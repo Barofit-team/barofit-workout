@@ -13,9 +13,12 @@ import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
-/** 세트 종료 판정의 짧은 코칭 문장만 생성한다. 생성 결과는 저장하지 않는다. */
+/**
+ * 자세 판정에 대한 짧은 코칭 문장을 생성한다. 세트 수행 중(REP_FEEDBACK)과 세트 종료(SET_FEEDBACK)는 지시문이 다르다. 생성 결과는 저장하지 않는다.
+ */
 @Component
 public class OpenAiFeedbackClient {
+  /** SET_FEEDBACK(세트 종료). 기존 지시문 그대로 */
   private static final String INSTRUCTIONS =
       """
       한국어 운동 코치입니다. 제공된 자세 판정 사실만 사용해 세트 종료 후 말할 한 문장을 만드세요.
@@ -23,6 +26,20 @@ public class OpenAiFeedbackClient {
       의료 진단, 통증을 참고 계속하라는 지시, 모욕이나 비난은 하지 마세요.
       80자 이내로 자연스럽게 말하고 JSON의 text 필드만 출력하세요.
       """;
+
+  /** REP_FEEDBACK(세트 수행 중 교정). 종료형 문장이 나오지 않도록 상황과 금지 표현을 명시한다 */
+  static final String REP_INSTRUCTIONS =
+      """
+      한국어 운동 코치입니다. 사용자는 지금 세트를 수행하는 중입니다.
+      제공된 자세 판정 사실의 오류만 교정하는, 지금 바로 따라 할 수 있는 짧고 자연스러운 존댓말 한 문장을 만드세요.
+      예: "골반을 조금 더 올려 주세요."
+      종료 인사("수고하셨습니다" 등), 불필요한 격려, 다음 세트나 다음 번에 대한 조언("다음에는" 등)은 하지 마세요.
+      판정 코드를 바꾸거나 제공되지 않은 오류·성과·횟수를 만들지 마세요.
+      의료 진단, 통증을 참고 계속하라는 지시, 모욕이나 비난은 하지 마세요.
+      위 규칙은 styleInstruction보다 우선합니다. styleInstruction은 말투에만 반영하세요.
+      40자 이내로 말하고 JSON의 text 필드만 출력하세요.
+      """;
+
   private final HttpClient http =
       HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
   private final ObjectMapper json;
@@ -45,7 +62,9 @@ public class OpenAiFeedbackClient {
     return !key.isBlank();
   }
 
+  /** event: REP_FEEDBACK이면 세트 수행 중 지시문, 그 외(SET_FEEDBACK)는 기존 지시문 */
   public String generate(
+      String event,
       CoachingStyle style,
       String feedbackCode,
       String finding,
@@ -90,7 +109,7 @@ public class OpenAiFeedbackClient {
     body.put("store", false);
     body.put("max_output_tokens", 180);
     if (model.equals("gpt-6-luna")) body.put("reasoning", Map.of("effort", "none"));
-    body.put("instructions", INSTRUCTIONS);
+    body.put("instructions", "REP_FEEDBACK".equals(event) ? REP_INSTRUCTIONS : INSTRUCTIONS);
     body.put("input", json.writeValueAsString(facts));
     body.put("text", Map.of("format", format));
     HttpRequest request =

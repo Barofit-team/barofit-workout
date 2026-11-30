@@ -3,6 +3,9 @@ package com.barofit.workout;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.*;
 
 import java.time.Instant;
@@ -30,11 +33,97 @@ class CoachingWebSocketHandlerTest {
     verifyCorrelation(true);
   }
 
+  @Test
+  void repFeedbackPassesEventToGenerator() throws Exception {
+    var feedback = configuredFeedback();
+    when(feedback.generate(
+            eq("REP_FEEDBACK"),
+            any(),
+            eq("HIP_DROP"),
+            anyString(),
+            nullable(Integer.class),
+            nullable(Integer.class)))
+        .thenReturn("골반을 조금 더 올려 주세요.");
+    var payload =
+        coach(
+            "{\"type\":\"COACH_EVENT\",\"eventType\":\"REP_FEEDBACK\",\"feedbackCode\":\"HIP_DROP\",\"requestId\":\"rep-1\"}",
+            feedback,
+            false);
+    assertThat(payload.path("type").asText()).isEqualTo("REP_FEEDBACK");
+    assertThat(payload.path("text").asText()).isEqualTo("골반을 조금 더 올려 주세요.");
+    assertThat(payload.path("requestId").asText()).isEqualTo("rep-1");
+    verify(feedback)
+        .generate(
+            eq("REP_FEEDBACK"),
+            eq(CoachingStyle.CALM),
+            eq("HIP_DROP"),
+            eq(CoachingMessageCatalog.finding("HIP_DROP")),
+            isNull(),
+            isNull());
+  }
+
+  @Test
+  void repFeedbackFallsBackToCatalogWhenGenerationFails() throws Exception {
+    var feedback = configuredFeedback();
+    when(feedback.generate(any(), any(), any(), any(), any(), any()))
+        .thenThrow(new java.io.IOException("unavailable"));
+    var payload =
+        coach(
+            "{\"type\":\"COACH_EVENT\",\"eventType\":\"REP_FEEDBACK\",\"feedbackCode\":\"HIP_DROP\",\"requestId\":\"rep-2\"}",
+            feedback,
+            false);
+    assertThat(payload.path("text").asText())
+        .isEqualTo(
+            CoachingMessageCatalog.text(
+                CoachingStyle.CALM,
+                "REP_FEEDBACK",
+                new ObjectMapper().readTree("{\"feedbackCode\":\"HIP_DROP\"}"),
+                new ObjectMapper().readTree("{}")));
+    assertThat(payload.path("requestId").asText()).isEqualTo("rep-2");
+  }
+
+  @Test
+  void setFeedbackPassesItsOwnEvent() throws Exception {
+    var feedback = configuredFeedback();
+    when(feedback.generate(any(), any(), any(), any(), any(), any())).thenReturn("한 세트를 잘 마쳤어요.");
+    coach(
+        "{\"type\":\"COACH_EVENT\",\"eventType\":\"SET_FEEDBACK\",\"feedbackCode\":\"HIP_DROP\",\"actualReps\":10}",
+        feedback,
+        false);
+    verify(feedback)
+        .generate(
+            eq("SET_FEEDBACK"),
+            eq(CoachingStyle.CALM),
+            eq("HIP_DROP"),
+            anyString(),
+            eq(10),
+            isNull());
+  }
+
+  private static OpenAiFeedbackClient configuredFeedback() {
+    var feedback = mock(OpenAiFeedbackClient.class);
+    when(feedback.configured()).thenReturn(true);
+    return feedback;
+  }
+
   private void verifyCorrelation(boolean failSynthesis) throws Exception {
+    var payload =
+        coach(
+            "{\"type\":\"COACH_EVENT\",\"eventType\":\"WORKOUT_START\",\"requestId\":\"phase-2-request-7\"}",
+            mock(OpenAiFeedbackClient.class),
+            failSynthesis);
+    assertThat(payload.path("requestId").asText()).isEqualTo("phase-2-request-7");
+    assertThat(payload.path("type").asText()).isEqualTo("WORKOUT_START");
+    assertThat(payload.path("text").asText()).isNotBlank();
+    assertThat(payload.has("audioBase64")).isEqualTo(!failSynthesis);
+  }
+
+  /** 인증된 소켓에 COACH_EVENT 1건을 보내고 첫 응답 JSON을 돌려준다 */
+  private tools.jackson.databind.JsonNode coach(
+      String message, OpenAiFeedbackClient feedback, boolean failSynthesis) throws Exception {
     var json = new ObjectMapper();
     var sessions = mock(WorkoutSessionService.class);
     var audio = mock(ElevenLabsClient.class);
-    var feedback = mock(OpenAiFeedbackClient.class);
     var socket = mock(WebSocketSession.class);
     var user = UUID.randomUUID();
     var session = UUID.randomUUID();
@@ -81,16 +170,9 @@ class CoachingWebSocketHandlerTest {
             feedback,
             json);
     try {
-      handler.handleTextMessage(
-          socket,
-          new TextMessage(
-              "{\"type\":\"COACH_EVENT\",\"eventType\":\"WORKOUT_START\",\"requestId\":\"phase-2-request-7\"}"));
+      handler.handleTextMessage(socket, new TextMessage(message));
       assertThat(received.await(5, TimeUnit.SECONDS)).isTrue();
-      var payload = json.readTree(response.get());
-      assertThat(payload.path("requestId").asText()).isEqualTo("phase-2-request-7");
-      assertThat(payload.path("type").asText()).isEqualTo("WORKOUT_START");
-      assertThat(payload.path("text").asText()).isNotBlank();
-      assertThat(payload.has("audioBase64")).isEqualTo(!failSynthesis);
+      return json.readTree(response.get());
     } finally {
       handler.shutdown();
     }

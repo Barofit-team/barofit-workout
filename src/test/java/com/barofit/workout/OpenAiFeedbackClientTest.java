@@ -43,6 +43,7 @@ class OpenAiFeedbackClientTest {
       OpenAiFeedbackClient client = client(server, "test-key");
       assertThat(
               client.generate(
+                  "SET_FEEDBACK",
                   CoachingStyle.CALM,
                   "KNEE_IN",
                   CoachingMessageCatalog.finding("KNEE_IN"),
@@ -54,6 +55,8 @@ class OpenAiFeedbackClientTest {
       assertThat(request.path("model").asText()).isEqualTo("gpt-6-luna");
       assertThat(request.path("text").path("format").path("type").asText())
           .isEqualTo("json_schema");
+      // SET_FEEDBACK 지시문은 기존 문구 그대로
+      assertThat(request.path("instructions").asText()).isEqualTo(SET_FEEDBACK_INSTRUCTIONS);
       var facts = json.readTree(request.path("input").asText());
       assertThat(facts.path("feedbackCode").asText()).isEqualTo("KNEE_IN");
       assertThat(facts.path("actualReps").asInt()).isEqualTo(12);
@@ -88,6 +91,7 @@ class OpenAiFeedbackClientTest {
       assertThatThrownBy(() ->
               client(server, "test-key")
                   .generate(
+                      "SET_FEEDBACK",
                       CoachingStyle.FRIENDLY,
                       "GOOD_FORM",
                       CoachingMessageCatalog.finding("GOOD_FORM"),
@@ -104,9 +108,74 @@ class OpenAiFeedbackClientTest {
     OpenAiFeedbackClient client =
         new OpenAiFeedbackClient(json, "", "gpt-6-luna", "http://127.0.0.1:1");
     assertThat(client.configured()).isFalse();
-    assertThatThrownBy(() -> client.generate(CoachingStyle.CALM, "KNEE_IN", "무릎 안쪽 이동", null, null))
+    assertThatThrownBy(() ->
+            client.generate("REP_FEEDBACK", CoachingStyle.CALM, "KNEE_IN", "무릎 안쪽 이동", null, null))
         .isInstanceOf(java.io.IOException.class);
   }
+
+  @Test
+  void repFeedbackUsesInSetInstructionsWithSameFacts() throws Exception {
+    AtomicReference<String> requestBody = new AtomicReference<>();
+    HttpServer server =
+        server(exchange -> {
+          requestBody.set(
+              new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+          String feedback = json.writeValueAsString(java.util.Map.of("text", "골반을 조금 더 올려 주세요."));
+          respond(
+              exchange,
+              200,
+              json.writeValueAsString(
+                  java.util.Map.of(
+                      "status",
+                      "completed",
+                      "output",
+                      java.util.List.of(
+                          java.util.Map.of(
+                              "type",
+                              "message",
+                              "content",
+                              java.util.List.of(
+                                  java.util.Map.of("type", "output_text", "text", feedback)))))));
+        });
+    try {
+      assertThat(
+              client(server, "test-key")
+                  .generate(
+                      "REP_FEEDBACK",
+                      CoachingStyle.ANALYTICAL,
+                      "HIP_DROP",
+                      CoachingMessageCatalog.finding("HIP_DROP"),
+                      null,
+                      null))
+          .isEqualTo("골반을 조금 더 올려 주세요.");
+      var request = json.readTree(requestBody.get());
+      String instructions = request.path("instructions").asText();
+      assertThat(instructions).isEqualTo(OpenAiFeedbackClient.REP_INSTRUCTIONS);
+      assertThat(instructions)
+          .contains("지금 세트를 수행하는 중", "수고하셨습니다", "다음에는", "styleInstruction보다 우선")
+          .doesNotContain("세트 종료 후");
+      // 지시문만 다르고 요청 형식·전달 사실은 SET_FEEDBACK과 같다
+      assertThat(request.path("store").asBoolean()).isFalse();
+      assertThat(request.path("model").asText()).isEqualTo("gpt-6-luna");
+      assertThat(request.path("text").path("format").path("type").asText())
+          .isEqualTo("json_schema");
+      var facts = json.readTree(request.path("input").asText());
+      assertThat(facts.path("feedbackCode").asText()).isEqualTo("HIP_DROP");
+      assertThat(facts.path("styleInstruction").asText()).isEqualTo("관찰된 사실과 다음 동작을 구체적으로");
+      assertThat(facts.has("actualReps")).isFalse();
+    } finally {
+      server.stop(0);
+    }
+  }
+
+  /** 변경 전 지시문 원문. SET_FEEDBACK 요청이 바뀌지 않았는지 고정값으로 확인한다 */
+  private static final String SET_FEEDBACK_INSTRUCTIONS =
+      """
+      한국어 운동 코치입니다. 제공된 자세 판정 사실만 사용해 세트 종료 후 말할 한 문장을 만드세요.
+      판정 코드를 바꾸거나 없던 오류·성과·횟수를 만들지 마세요.
+      의료 진단, 통증을 참고 계속하라는 지시, 모욕이나 비난은 하지 마세요.
+      80자 이내로 자연스럽게 말하고 JSON의 text 필드만 출력하세요.
+      """;
 
   private OpenAiFeedbackClient client(HttpServer server, String key) {
     return new OpenAiFeedbackClient(

@@ -138,6 +138,7 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
           String code = message.path("feedbackCode").asText();
           text =
               feedback.generate(
+                  event,
                   style,
                   code,
                   CoachingMessageCatalog.finding(code),

@@ -9,4 +9,4 @@ fi
 
 install -m 600 -o 1001 -g 1001 /run/secrets/jwt/jwt-jwks.json /app/secrets/jwt-jwks.json
 
-exec setpriv --reuid=1001 --regid=1001 --clear-groups java -jar /app/app.jar
+exec setpriv --reuid=1001 --regid=1001 --clear-groups java org.springframework.boot.loader.launch.JarLauncher

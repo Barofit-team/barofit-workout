@@ -12,6 +12,8 @@ import tools.jackson.databind.ObjectMapper;
 
 class OpenAiFeedbackClientTest {
   private final ObjectMapper json = new ObjectMapper();
+  private final io.micrometer.core.instrument.simple.SimpleMeterRegistry registry =
+      new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
 
   @Test
   void sendsOnlyValidatedFactsWithoutStorageAndReadsStructuredFeedback() throws Exception {
@@ -104,9 +106,26 @@ class OpenAiFeedbackClientTest {
   }
 
   @Test
+  void rateLimitRecordsOneFailedRequestWithoutTokenOrCostUsage() throws Exception {
+    HttpServer server = server(exchange -> respond(exchange, 429, "{}"));
+    try {
+      assertThatThrownBy(() ->
+              client(server, "test-key")
+                  .generate("REP_FEEDBACK", CoachingStyle.CALM, "KNEE_IN", "무릎 안쪽 이동", null, null))
+          .isInstanceOf(java.io.IOException.class);
+      assertThat(registry.get("barofit.ai.request").tag("outcome", "rate_limited").timer().count())
+          .isEqualTo(1);
+      assertThat(registry.find("barofit.ai.tokens").counter()).isNull();
+      assertThat(registry.find("barofit.ai.estimated.cost.usd").counter()).isNull();
+    } finally {
+      server.stop(0);
+    }
+  }
+
+  @Test
   void missingKeyDoesNotCallProvider() {
     OpenAiFeedbackClient client =
-        new OpenAiFeedbackClient(json, "", "gpt-6-luna", "http://127.0.0.1:1");
+        new OpenAiFeedbackClient(json, "", "gpt-6-luna", "http://127.0.0.1:1", telemetry());
     assertThat(client.configured()).isFalse();
     assertThatThrownBy(() ->
             client.generate("REP_FEEDBACK", CoachingStyle.CALM, "KNEE_IN", "무릎 안쪽 이동", null, null))
@@ -177,9 +196,13 @@ class OpenAiFeedbackClientTest {
       80자 이내로 자연스럽게 말하고 JSON의 text 필드만 출력하세요.
       """;
 
+  private AiTelemetry telemetry() {
+    return new AiTelemetry(registry, "", -1, -1, -1);
+  }
+
   private OpenAiFeedbackClient client(HttpServer server, String key) {
     return new OpenAiFeedbackClient(
-        json, key, "gpt-6-luna", "http://127.0.0.1:" + server.getAddress().getPort());
+        json, key, "gpt-6-luna", "http://127.0.0.1:" + server.getAddress().getPort(), telemetry());
   }
 
   private static HttpServer server(com.sun.net.httpserver.HttpHandler handler) throws Exception {

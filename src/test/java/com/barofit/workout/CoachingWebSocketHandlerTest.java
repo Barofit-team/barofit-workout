@@ -168,7 +168,8 @@ class CoachingWebSocketHandlerTest {
             audio,
             mock(CoachingProfileClient.class),
             feedback,
-            json);
+            json,
+            mock(AiTelemetry.class));
     try {
       handler.handleTextMessage(socket, new TextMessage(message));
       assertThat(received.await(5, TimeUnit.SECONDS)).isTrue();

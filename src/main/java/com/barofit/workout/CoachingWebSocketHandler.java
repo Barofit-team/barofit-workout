@@ -28,6 +28,7 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
   private final CoachingProfileClient profiles;
   private final OpenAiFeedbackClient feedback;
   private final ObjectMapper json;
+  private final AiTelemetry telemetry;
   private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
 
   public CoachingWebSocketHandler(
@@ -36,7 +37,9 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
       ElevenLabsClient elevenLabs,
       CoachingProfileClient profiles,
       OpenAiFeedbackClient feedback,
-      ObjectMapper json) {
+      ObjectMapper json,
+      AiTelemetry telemetry) {
+    this.telemetry = telemetry;
     this.decoder = decoder;
     this.sessions = sessions;
     this.elevenLabs = elevenLabs;
@@ -145,6 +148,7 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
                   boundedInt(message.path("actualReps"), 1000),
                   boundedInt(message.path("actualDurationSeconds"), 3600));
         } catch (Exception ignored) {
+          telemetry.fallback("openai");
           text = fallback;
         }
       }
@@ -167,6 +171,7 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
           socket.sendMessage(new TextMessage(json.writeValueAsString(payload)));
       }
     } catch (Exception ex) {
+      telemetry.fallback("elevenlabs");
       // 음성 생성 실패는 운동 진행을 막지 않는다. 앱은 로컬 TTS로 대체할 수 있다.
       try {
         synchronized (socket) {

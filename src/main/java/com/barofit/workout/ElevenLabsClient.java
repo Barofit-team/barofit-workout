@@ -19,12 +19,15 @@ public class ElevenLabsClient {
   private final String key;
   private final String voiceId;
   private final String modelId;
+  private final AiTelemetry telemetry;
 
   public ElevenLabsClient(
       ObjectMapper json,
       @Value("${barofit.elevenlabs.api-key:}") String key,
       @Value("${barofit.elevenlabs.voice-id:}") String voiceId,
-      @Value("${barofit.elevenlabs.model-id:eleven_multilingual_v2}") String modelId) {
+      @Value("${barofit.elevenlabs.model-id:eleven_multilingual_v2}") String modelId,
+      AiTelemetry telemetry) {
+    this.telemetry = telemetry;
     this.json = json;
     this.key = key;
     this.voiceId = voiceId;
@@ -50,15 +53,33 @@ public class ElevenLabsClient {
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(body))
             .build();
-    HttpResponse<java.io.InputStream> response =
-        http.send(request, HttpResponse.BodyHandlers.ofInputStream());
-    try (var stream = response.body()) {
-      if (response.statusCode() != 200)
-        throw new IOException("ElevenLabs returned HTTP " + response.statusCode());
-      byte[] audio = stream.readNBytes(1_000_001);
-      if (audio.length == 0 || audio.length > 1_000_000)
-        throw new IOException("Invalid ElevenLabs audio size");
-      return audio;
+    long started = System.nanoTime();
+    String outcome = "network_error";
+    telemetry.characters(modelId, text);
+    try {
+      HttpResponse<java.io.InputStream> response =
+          http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+      try (var stream = response.body()) {
+        if (response.statusCode() != 200) {
+          outcome = response.statusCode() == 429 ? "rate_limited" : "http_error";
+          throw new IOException("ElevenLabs returned HTTP " + response.statusCode());
+        }
+        outcome = "invalid_response";
+        byte[] audio = stream.readNBytes(1_000_001);
+        if (audio.length == 0 || audio.length > 1_000_000)
+          throw new IOException("Invalid ElevenLabs audio size");
+        outcome = "success";
+        return audio;
+      }
+    } catch (java.net.http.HttpTimeoutException ex) {
+      outcome = "timeout";
+      throw ex;
+    } catch (InterruptedException ex) {
+      outcome = "interrupted";
+      Thread.currentThread().interrupt();
+      throw ex;
+    } finally {
+      telemetry.request("elevenlabs", modelId, outcome, started);
     }
   }
 }

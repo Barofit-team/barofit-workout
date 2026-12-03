@@ -46,12 +46,15 @@ public class OpenAiFeedbackClient {
   private final String key;
   private final String model;
   private final URI endpoint;
+  private final AiTelemetry telemetry;
 
   public OpenAiFeedbackClient(
       ObjectMapper json,
       @Value("${barofit.openai.api-key:}") String key,
       @Value("${barofit.openai.model:gpt-6-luna}") String model,
-      @Value("${barofit.openai.base-url:https://api.openai.com}") String baseUrl) {
+      @Value("${barofit.openai.base-url:https://api.openai.com}") String baseUrl,
+      AiTelemetry telemetry) {
+    this.telemetry = telemetry;
     this.json = json;
     this.key = key;
     this.model = model;
@@ -119,22 +122,40 @@ public class OpenAiFeedbackClient {
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)))
             .build();
-    HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
-    if (response.statusCode() != 200)
-      throw new IOException("OpenAI returned HTTP " + response.statusCode());
-    JsonNode result = json.readTree(response.body());
-    if (!"completed".equals(result.path("status").asText()))
-      throw new IOException("OpenAI response was not completed");
-    for (JsonNode item : result.path("output")) {
-      if (!"message".equals(item.path("type").asText())) continue;
-      for (JsonNode content : item.path("content")) {
-        if (!"output_text".equals(content.path("type").asText())) continue;
-        String text = json.readTree(content.path("text").asText()).path("text").asText("").trim();
-        if (text.isBlank() || text.length() > 120 || text.contains("\n") || text.contains("\r"))
-          throw new IOException("OpenAI feedback did not meet the length and format rules");
-        return text;
+    long started = System.nanoTime();
+    String outcome = "network_error";
+    try {
+      HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+      if (response.statusCode() != 200) {
+        outcome = response.statusCode() == 429 ? "rate_limited" : "http_error";
+        throw new IOException("OpenAI returned HTTP " + response.statusCode());
       }
+      outcome = "invalid_response";
+      JsonNode result = json.readTree(response.body());
+      telemetry.usage(model, result.path("usage"));
+      if (!"completed".equals(result.path("status").asText()))
+        throw new IOException("OpenAI response was not completed");
+      for (JsonNode item : result.path("output")) {
+        if (!"message".equals(item.path("type").asText())) continue;
+        for (JsonNode content : item.path("content")) {
+          if (!"output_text".equals(content.path("type").asText())) continue;
+          String text = json.readTree(content.path("text").asText()).path("text").asText("").trim();
+          if (text.isBlank() || text.length() > 120 || text.contains("\n") || text.contains("\r"))
+            throw new IOException("OpenAI feedback did not meet the length and format rules");
+          outcome = "success";
+          return text;
+        }
+      }
+      throw new IOException("OpenAI response did not contain feedback text");
+    } catch (java.net.http.HttpTimeoutException ex) {
+      outcome = "timeout";
+      throw ex;
+    } catch (InterruptedException ex) {
+      outcome = "interrupted";
+      Thread.currentThread().interrupt();
+      throw ex;
+    } finally {
+      telemetry.request("openai", model, outcome, started);
     }
-    throw new IOException("OpenAI response did not contain feedback text");
   }
 }

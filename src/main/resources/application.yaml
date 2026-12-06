@@ -28,6 +28,13 @@ barofit:
     api-key: ${OPENAI_API_KEY:}
     model: ${OPENAI_MODEL:gpt-6-luna}
     base-url: ${OPENAI_BASE_URL:https://api.openai.com}
+  engagement:
+    scheduler-enabled: ${ENGAGEMENT_SCHEDULER_ENABLED:false}
+    internal-token: ${ENGAGEMENT_INTERNAL_TOKEN:}
+    demo-enabled: ${ENGAGEMENT_DEMO_ENABLED:false}
+    demo-users: ${ENGAGEMENT_DEMO_USERS:}
+  push:
+    access-token: ${EXPO_ACCESS_TOKEN:}
   analytics:
     base-url: ${ANALYTICS_BASE_URL:http://localhost:3007}
     internal-token: ${ANALYTICS_INTERNAL_TOKEN:}

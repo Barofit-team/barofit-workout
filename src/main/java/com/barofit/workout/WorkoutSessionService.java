@@ -26,6 +26,9 @@ import tools.jackson.databind.ObjectMapper;
 
 @Service
 public class WorkoutSessionService {
+  @org.springframework.beans.factory.annotation.Autowired
+  private WeeklyEngagementService engagement;
+
   private final JdbcTemplate jdbc;
   private final ObjectMapper json;
   private final RoutineSnapshotClient routines;
@@ -97,6 +100,7 @@ public class WorkoutSessionService {
         throw conflict("루틴 원본이 변경되었습니다. 최신 루틴을 다시 조회해 주세요.");
       replaceSets(sessionId, request.sets());
       enqueueCompletionIfQualified(sessionId, request);
+      recordEngagement(userId, request);
       return get(userId, sessionId);
     }
     if (stored.revision() == request.revision()) {
@@ -122,7 +126,16 @@ public class WorkoutSessionService {
         sessionId);
     replaceSets(sessionId, request.sets());
     enqueueCompletionIfQualified(sessionId, request);
+    recordEngagement(userId, request);
     return get(userId, sessionId);
+  }
+
+  private void recordEngagement(UUID userId, SyncRequest request) {
+    if (engagement != null
+        && request.status() == SessionStatus.COMPLETED
+        && WorkoutCompletionPolicy.qualifies(request.routineSnapshot(), request.sets())) {
+      engagement.completed(userId, request.endedAt().atZone(ZoneId.of("Asia/Seoul")).toLocalDate());
+    }
   }
 
   public record DailyState(LocalDate date, boolean completed, UUID activeSessionId) {}

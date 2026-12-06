@@ -49,6 +49,11 @@ public class WeeklyWorkoutProgressService {
     if (weeklyGoal < 1 || weeklyGoal > 7)
       throw new BusinessException(WorkoutErrorCode.INVALID_WORKOUT, "주간 목표는 1~7회여야 합니다.");
     LocalDate today = LocalDate.now(SEOUL);
+    var dates = completedDates(userId);
+    return new WeeklyStreakResult(today, weeklyStreak(today, dates, weeklyGoal));
+  }
+
+  public Set<LocalDate> completedDates(UUID userId) {
     var dates = new HashSet<LocalDate>();
     jdbc.query(
         """
@@ -68,7 +73,7 @@ public class WeeklyWorkoutProgressService {
             dates.add(rs.getTimestamp("ended_at").toInstant().atZone(SEOUL).toLocalDate());
         },
         userId);
-    return new WeeklyStreakResult(today, weeklyStreak(today, dates, weeklyGoal));
+    return dates;
   }
 
   static int weeklyStreak(LocalDate today, Set<LocalDate> dates, int goal) {

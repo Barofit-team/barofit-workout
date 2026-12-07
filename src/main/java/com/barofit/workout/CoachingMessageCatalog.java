@@ -5,22 +5,12 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import tools.jackson.databind.JsonNode;
 
-/** 판정 코드는 유지하고 사용자에게 읽어 줄 문장만 온보딩 스타일에 맞게 선택한다. */
+/** 판정 코드별 코칭 문장과 운동 안내 문구를 단일 톤(차분한 존댓말)으로 관리한다. */
 public final class CoachingMessageCatalog {
   private static final int MAX_SET_ERROR_CODES = 5;
   private static final int MAX_ERROR_COUNT = 1000;
 
-  private record FeedbackSpec(
-      String finding, String friendly, String calm, String sparta, String analytical) {
-    String text(CoachingStyle style) {
-      return switch (style) {
-        case FRIENDLY -> friendly;
-        case CALM -> calm;
-        case SPARTA -> sparta;
-        case ANALYTICAL -> analytical;
-      };
-    }
-  }
+  private record FeedbackSpec(String finding, String text) {}
 
   private static final Map<String, FeedbackSpec> SPECS = buildSpecs();
 
@@ -41,12 +31,11 @@ public final class CoachingMessageCatalog {
   }
 
   /** AUTH_OK로 클라이언트에 전달할 오류 코드별 기본 교정 문구 맵(GOOD_FORM 제외). */
-  public static Map<String, String> feedbackMessages(CoachingStyle style) {
-    CoachingStyle resolved = style == null ? CoachingStyle.CALM : style;
+  public static Map<String, String> feedbackMessages() {
     Map<String, String> messages = new LinkedHashMap<>();
     for (Map.Entry<String, FeedbackSpec> entry : SPECS.entrySet()) {
       if ("GOOD_FORM".equals(entry.getKey())) continue;
-      messages.put(entry.getKey(), entry.getValue().text(resolved));
+      messages.put(entry.getKey(), entry.getValue().text());
     }
     String hipRaise = messages.get("HIP_RAISE");
     if (hipRaise != null) messages.put("HIP_HIGH", hipRaise);
@@ -99,129 +88,106 @@ public final class CoachingMessageCatalog {
     return null;
   }
 
-  public static String text(
-      CoachingStyle style, String event, JsonNode message, JsonNode snapshot) {
+  public static String text(String event, JsonNode message, JsonNode snapshot) {
     return switch (event) {
-      case "WORKOUT_START" ->
-          switch (style) {
-            case FRIENDLY -> "좋아요! 오늘 운동을 함께 시작해 볼까요? 준비 자세를 확인해 주세요.";
-            case CALM -> "운동을 시작합니다. 준비 자세를 확인해 주세요.";
-            case SPARTA -> "운동 시작! 준비 자세를 잡고 집중하세요.";
-            case ANALYTICAL -> "운동을 시작합니다. 첫 동작의 자세와 목표를 확인하세요.";
-          };
-      case "EXERCISE_START" -> exerciseIntro(style, message.path("exerciseId").asText(), snapshot);
-      case "REP_FEEDBACK" -> feedback(style, message.path("feedbackCode").asText());
-      case "SET_FEEDBACK" -> setFeedback(style, primaryFeedbackCode(message));
-      case "WORKOUT_FINISH" ->
-          switch (style) {
-            case FRIENDLY -> "오늘 운동 끝! 정말 수고했어요.";
-            case CALM -> "오늘 운동을 마쳤습니다. 수고하셨습니다.";
-            case SPARTA -> "오늘 운동 완료! 끝까지 해냈습니다.";
-            case ANALYTICAL -> "오늘 운동을 마쳤습니다. 수행 기록을 확인해 보세요.";
-          };
+      case "EXERCISE_START" -> exerciseIntro(message, snapshot);
+      case "REP_FEEDBACK" -> feedback(message.path("feedbackCode").asText());
+      case "SET_FEEDBACK" -> setFeedback(primaryFeedbackCode(message));
+      case "WORKOUT_FINISH" -> "오늘 운동을 마쳤습니다. 수고하셨습니다.";
       default -> null;
     };
   }
 
-  private static String exerciseIntro(CoachingStyle style, String exerciseId, JsonNode snapshot) {
+  private static String exerciseIntro(JsonNode message, JsonNode snapshot) {
+    String exerciseId = message.path("exerciseId").asText("");
     if (exerciseId.equals("pushup")) exerciseId = "push-up";
+    String bodyView = message.path("bodyView").asText("").trim();
+    String direction =
+        switch (bodyView) {
+          case "side" -> "측면을 바라봐 주세요.";
+          case "front" -> "정면을 바라봐 주세요.";
+          default -> "";
+        };
     for (JsonNode exercise : snapshot.path("exercises")) {
       if (!exerciseId.equals(exercise.path("exerciseId").asText())) continue;
-      String intro = exercise.path("introTtsText").asText("");
+      String intro = exercise.path("introTtsText").asText("").trim();
       if (intro.isBlank()) return null;
-      String prefix =
-          switch (style) {
-            case FRIENDLY -> "좋아요, 지금 운동을 시작할게요. ";
-            case CALM -> "지금 운동을 시작합니다. ";
-            case SPARTA -> "운동 시작! 자세를 잡으세요. ";
-            case ANALYTICAL -> "운동을 시작합니다. 수행 자세를 확인하세요. ";
-          };
-      String text = prefix + intro;
+      String name = exercise.path("name").asText("").trim();
+      String text = composeExerciseIntro(name, direction, intro);
       return text.substring(0, Math.min(text.length(), 300));
     }
     return null;
   }
 
-  private static String setFeedback(CoachingStyle style, String code) {
-    String completion =
-        switch (style) {
-          case FRIENDLY -> "좋아요! 한 세트 끝냈어요. ";
-          case CALM -> "한 세트를 마쳤습니다. ";
-          case SPARTA -> "한 세트 완료! ";
-          case ANALYTICAL -> "한 세트를 완료했습니다. ";
-        };
+  private static String composeExerciseIntro(String name, String direction, String intro) {
+    String opening;
+    String posture;
+    int splitAt = introOpeningEndIndex(intro);
+    if (splitAt > 0) {
+      opening = intro.substring(0, splitAt).trim();
+      posture = intro.substring(splitAt).trim();
+    } else {
+      opening = name.isBlank() ? "" : withObjectParticle(name) + " 시작할게요.";
+      posture = intro;
+    }
+    StringBuilder out = new StringBuilder();
+    appendSentence(out, opening);
+    appendSentence(out, direction);
+    appendSentence(out, posture);
+    return out.toString();
+  }
+
+  private static int introOpeningEndIndex(String intro) {
+    int dot = intro.indexOf('.');
+    if (dot < 0) return -1;
+    String first = intro.substring(0, dot + 1).trim();
+    if (first.endsWith("시작할게요.") || first.endsWith("시작합니다.")) {
+      return dot + 1;
+    }
+    return -1;
+  }
+
+  private static String withObjectParticle(String word) {
+    char last = word.charAt(word.length() - 1);
+    if (last >= 0xAC00 && last <= 0xD7A3) {
+      return word + (((last - 0xAC00) % 28 != 0) ? "을" : "를");
+    }
+    return word + "을";
+  }
+
+  private static void appendSentence(StringBuilder out, String sentence) {
+    if (sentence == null || sentence.isBlank()) return;
+    if (!out.isEmpty()) out.append(' ');
+    out.append(sentence.trim());
+  }
+
+  private static String setFeedback(String code) {
+    String completion = "한 세트를 마쳤습니다. ";
     String normalized = normalizeCode(code);
-    String correction = feedback(style, normalized);
+    String correction = feedback(normalized);
     if (correction == null || "GOOD_FORM".equals(normalized)) return completion.trim();
     return completion + correction;
   }
 
-  private static String feedback(CoachingStyle style, String code) {
+  private static String feedback(String code) {
     FeedbackSpec spec = SPECS.get(normalizeCode(code));
-    return spec == null ? null : spec.text(style);
+    return spec == null ? null : spec.text();
   }
 
-  private static void put(
-      Map<String, FeedbackSpec> map,
-      String code,
-      String finding,
-      String friendly,
-      String calm,
-      String sparta,
-      String analytical) {
-    map.put(code, new FeedbackSpec(finding, friendly, calm, sparta, analytical));
-  }
-
-  /** 코칭 스타일 폐기 이후 추가된 코드는 전역 기본 스타일(CALM) 단일 문구로 관리한다. */
   private static void put(
       Map<String, FeedbackSpec> map, String code, String finding, String defaultText) {
-    map.put(code, new FeedbackSpec(finding, defaultText, defaultText, defaultText, defaultText));
+    map.put(code, new FeedbackSpec(finding, defaultText));
   }
 
   private static Map<String, FeedbackSpec> buildSpecs() {
     Map<String, FeedbackSpec> m = new LinkedHashMap<>();
 
-    // Legacy / Core catalog codes (기존 4스타일 계약 호환 유지)
-    put(
-        m,
-        "HIP_DROP",
-        "골반이 아래로 처짐. 몸통 정렬 유지 안내",
-        "골반이 조금 내려갔어요. 몸통을 곧게 유지해 볼까요?",
-        "골반이 아래로 처졌어요. 몸통을 곧게 유지해 주세요.",
-        "골반을 올리세요. 몸통을 곧게 유지하세요!",
-        "골반 처짐이 감지됐습니다. 어깨부터 발목까지 정렬을 유지하세요.");
-    put(
-        m,
-        "ELBOW_FLARE",
-        "팔꿈치가 바깥으로 벌어짐. 몸통 가까이 유지 안내",
-        "팔꿈치를 몸통 가까이 두면 더 좋아요.",
-        "팔꿈치를 몸통 가까이 유지해 주세요.",
-        "팔꿈치를 벌리지 마세요. 몸통 가까이!",
-        "팔꿈치 벌어짐이 감지됐습니다. 팔꿈치를 몸통 가까이 유지하세요.");
-    put(
-        m,
-        "SHALLOW_RANGE",
-        "동작 범위가 얕음. 가능한 범위에서 조금 더 깊게 움직이도록 안내",
-        "좋아요. 동작 범위를 조금만 더 넓혀 볼까요?",
-        "조금 더 깊게 움직여 주세요.",
-        "동작이 얕습니다. 조금 더 깊게!",
-        "동작 범위가 짧게 감지됐습니다. 가능한 범위에서 조금 더 깊게 움직이세요.");
-    put(
-        m,
-        "KNEE_IN",
-        "무릎이 안쪽으로 모임. 무릎을 발끝 방향에 맞추도록 안내",
-        "무릎이 안쪽으로 모이고 있어요. 발끝 방향에 맞춰 볼까요?",
-        "무릎이 안쪽으로 모이고 있어요. 발끝과 같은 방향으로 맞춰 주세요.",
-        "무릎 방향을 바로잡으세요. 발끝과 같은 방향으로!",
-        "무릎 안쪽 이동이 감지됐습니다. 무릎과 발끝 방향을 맞추세요.");
-    put(
-        m,
-        "GOOD_FORM",
-        "자세가 안정적임. 현재 자세 유지 격려",
-        "좋아요! 지금 자세를 유지해요.",
-        "좋습니다. 지금 자세를 유지해 주세요.",
-        "좋습니다! 이 자세를 유지하세요.",
-        "현재 자세가 안정적입니다. 같은 정렬을 유지하세요.");
+    // Core catalog codes
+    put(m, "HIP_DROP", "골반이 아래로 처짐. 몸통 정렬 유지 안내", "골반이 아래로 처졌어요. 몸통을 곧게 유지해 주세요.");
+    put(m, "ELBOW_FLARE", "팔꿈치가 바깥으로 벌어짐. 몸통 가까이 유지 안내", "팔꿈치를 몸통 가까이 유지해 주세요.");
+    put(m, "SHALLOW_RANGE", "동작 범위가 얕음. 가능한 범위에서 조금 더 깊게 움직이도록 안내", "조금 더 깊게 움직여 주세요.");
+    put(m, "KNEE_IN", "무릎이 안쪽으로 모임. 무릎을 발끝 방향에 맞추도록 안내", "무릎이 안쪽으로 모이고 있어요. 발끝과 같은 방향으로 맞춰 주세요.");
+    put(m, "GOOD_FORM", "자세가 안정적임. 현재 자세 유지 격려", "좋습니다. 지금 자세를 유지해 주세요.");
 
     // Pushup / Plank / Side Plank
     put(m, "HIP_RAISE", "골반이 위로 너무 들림. 몸을 일직선으로 유지 안내", "골반이 너무 올라가지 않게 몸을 일직선으로 맞춰 주세요.");

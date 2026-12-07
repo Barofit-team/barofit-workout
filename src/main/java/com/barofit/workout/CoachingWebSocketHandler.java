@@ -25,7 +25,6 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
   private final JwtDecoder decoder;
   private final WorkoutSessionService sessions;
   private final ElevenLabsClient elevenLabs;
-  private final CoachingProfileClient profiles;
   private final OpenAiFeedbackClient feedback;
   private final ObjectMapper json;
   private final AiTelemetry telemetry;
@@ -35,7 +34,6 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
       JwtDecoder decoder,
       WorkoutSessionService sessions,
       ElevenLabsClient elevenLabs,
-      CoachingProfileClient profiles,
       OpenAiFeedbackClient feedback,
       ObjectMapper json,
       AiTelemetry telemetry) {
@@ -43,7 +41,6 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
     this.decoder = decoder;
     this.sessions = sessions;
     this.elevenLabs = elevenLabs;
-    this.profiles = profiles;
     this.feedback = feedback;
     this.json = json;
   }
@@ -84,8 +81,7 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
       socket.close(CloseStatus.POLICY_VIOLATION);
       return;
     }
-    CoachingStyle style = (CoachingStyle) socket.getAttributes().get("coachingStyle");
-    String text = CoachingMessageCatalog.text(style, event, message, session.routineSnapshot());
+    String text = CoachingMessageCatalog.text(event, message, session.routineSnapshot());
     if (text == null) return;
     long now = System.currentTimeMillis();
     String rateKey = "lastAudioAt:" + event + ":" + text;
@@ -96,7 +92,7 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
     String exerciseName =
         CoachingMessageCatalog.exerciseName(
             message.path("exerciseId").asText(""), session.routineSnapshot());
-    workers.submit(() -> sendCoaching(socket, event, text, message, style, sequence, exerciseName));
+    workers.submit(() -> sendCoaching(socket, event, text, message, sequence, exerciseName));
   }
 
   private void authenticate(WebSocketSession socket, JsonNode message) throws IOException {
@@ -109,10 +105,8 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
       UUID sessionId = UUID.fromString(message.path("sessionId").asText());
       UUID userId = UUID.fromString(decoder.decode(token).getSubject());
       sessions.get(userId, sessionId);
-      CoachingStyle style = profiles.style(userId, token);
       socket.getAttributes().put("userId", userId);
       socket.getAttributes().put("sessionId", sessionId);
-      socket.getAttributes().put("coachingStyle", style);
       socket.getAttributes().put("coachingSequence", new AtomicLong());
       socket.getAttributes().put("repGptInFlight", new AtomicBoolean());
       socket.getAttributes().put("setGptInFlight", new AtomicBoolean());
@@ -124,10 +118,8 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
                       "AUTH_OK",
                       "text",
                       "연결되었습니다.",
-                      "coachingStyle",
-                      style.name(),
                       "feedbackMessages",
-                      CoachingMessageCatalog.feedbackMessages(style)))));
+                      CoachingMessageCatalog.feedbackMessages()))));
     } catch (Exception ex) {
       socket.close(CloseStatus.POLICY_VIOLATION);
     }
@@ -138,7 +130,6 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
       String event,
       String fallback,
       JsonNode message,
-      CoachingStyle style,
       long sequence,
       String exerciseName) {
     String text = fallback;
@@ -164,7 +155,6 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
           text =
               feedback.generate(
                   event,
-                  style,
                   code,
                   finding,
                   boundedInt(message.path("actualReps"), 1000),

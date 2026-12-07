@@ -23,24 +23,23 @@ public class OpenAiFeedbackClient {
   /** SET_FEEDBACK(세트 종료). 복수 오류 빈도를 종합해 핵심 1~2가지를 우선 안내한다 */
   static final String SET_INSTRUCTIONS =
       """
-      한국어 운동 코치입니다. 제공된 자세 판정 사실만 사용해 세트 종료 후 말할 한 문장을 만드세요.
+      한국어 운동 코치입니다. 제공된 자세 판정 사실만 사용해 세트 종료 후 말할 차분하고 간결한 존댓말 한 문장을 만드세요.
       observedErrors에 여러 오류가 있으면 발생 빈도가 높은 핵심 오류 1~2가지를 우선 종합해 안내하세요.
       오류가 없고 GOOD_FORM이면 세트 완주와 안정적인 자세 유지를 격려하세요.
       판정 코드를 바꾸거나 없던 오류·성과·횟수를 만들지 마세요.
       의료 진단, 통증을 참고 계속하라는 지시, 모욕이나 비난은 하지 마세요.
-      80자 이내로 자연스럽게 말하고 JSON의 text 필드만 출력하세요.
+      70자 이내로 자연스럽게 말하고 JSON의 text 필드만 출력하세요.
       """;
 
   /** REP_FEEDBACK(세트 수행 중 교정). 종료형 문장이 나오지 않도록 상황과 금지 표현을 명시한다 */
   static final String REP_INSTRUCTIONS =
       """
       한국어 운동 코치입니다. 사용자는 지금 세트를 수행하는 중입니다.
-      제공된 자세 판정 사실의 오류만 교정하는, 지금 바로 따라 할 수 있는 짧고 자연스러운 존댓말 한 문장을 만드세요.
+      제공된 자세 판정 사실의 오류만 교정하는, 지금 바로 따라 할 수 있는 차분하고 간결한 존댓말 한 문장을 만드세요.
       예: "골반을 조금 더 올려 주세요."
       종료 인사("수고하셨습니다" 등), 불필요한 격려, 다음 세트나 다음 번에 대한 조언("다음에는" 등)은 하지 마세요.
       판정 코드를 바꾸거나 제공되지 않은 오류·성과·횟수를 만들지 마세요.
       의료 진단, 통증을 참고 계속하라는 지시, 모욕이나 비난은 하지 마세요.
-      위 규칙은 styleInstruction보다 우선합니다. styleInstruction은 말투에만 반영하세요.
       40자 이내로 말하고 JSON의 text 필드만 출력하세요.
       """;
 
@@ -72,20 +71,17 @@ public class OpenAiFeedbackClient {
   /** event: REP_FEEDBACK이면 세트 수행 중 지시문, 그 외(SET_FEEDBACK)는 세트 종료 지시문 */
   public String generate(
       String event,
-      CoachingStyle style,
       String feedbackCode,
       String finding,
       Integer actualReps,
       Integer actualDurationSeconds)
       throws IOException, InterruptedException {
-    return generate(
-        event, style, feedbackCode, finding, actualReps, actualDurationSeconds, null, Map.of());
+    return generate(event, feedbackCode, finding, actualReps, actualDurationSeconds, null, Map.of());
   }
 
   /** 세트 종료 시 복수 오류 빈도(errorCounts)와 종목명(exerciseName)까지 함께 전달하는 생성 메서드 */
   public String generate(
       String event,
-      CoachingStyle style,
       String feedbackCode,
       String finding,
       Integer actualReps,
@@ -94,16 +90,7 @@ public class OpenAiFeedbackClient {
       Map<String, Integer> errorCounts)
       throws IOException, InterruptedException {
     if (!configured()) throw new IOException("OpenAI credentials are not configured");
-    String styleGuide =
-        switch (style) {
-          case FRIENDLY -> "친근하고 따뜻하게 격려하되 교정 지시는 분명하게";
-          case CALM -> "차분하고 간결하게";
-          case SPARTA -> "힘있고 단호하게, 다만 압박·모욕 없이";
-          case ANALYTICAL -> "관찰된 사실과 다음 동작을 구체적으로";
-        };
     Map<String, Object> facts = new LinkedHashMap<>();
-    facts.put("coachingStyle", style.name());
-    facts.put("styleInstruction", styleGuide);
     if (exerciseName != null && !exerciseName.isBlank()) facts.put("exerciseName", exerciseName);
     facts.put("feedbackCode", feedbackCode);
     facts.put("observedFinding", finding);

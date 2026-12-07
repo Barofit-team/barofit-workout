@@ -93,7 +93,10 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
     if (last != null && now - last < 4000) return;
     socket.getAttributes().put(rateKey, now);
     long sequence = ((AtomicLong) socket.getAttributes().get("coachingSequence")).incrementAndGet();
-    workers.submit(() -> sendCoaching(socket, event, text, message, style, sequence));
+    String exerciseName =
+        CoachingMessageCatalog.exerciseName(
+            message.path("exerciseId").asText(""), session.routineSnapshot());
+    workers.submit(() -> sendCoaching(socket, event, text, message, style, sequence, exerciseName));
   }
 
   private void authenticate(WebSocketSession socket, JsonNode message) throws IOException {
@@ -111,11 +114,20 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
       socket.getAttributes().put("sessionId", sessionId);
       socket.getAttributes().put("coachingStyle", style);
       socket.getAttributes().put("coachingSequence", new AtomicLong());
-      socket.getAttributes().put("gptInFlight", new AtomicBoolean());
+      socket.getAttributes().put("repGptInFlight", new AtomicBoolean());
+      socket.getAttributes().put("setGptInFlight", new AtomicBoolean());
       socket.sendMessage(
           new TextMessage(
               json.writeValueAsString(
-                  Map.of("type", "AUTH_OK", "text", "연결되었습니다.", "coachingStyle", style.name()))));
+                  Map.of(
+                      "type",
+                      "AUTH_OK",
+                      "text",
+                      "연결되었습니다.",
+                      "coachingStyle",
+                      style.name(),
+                      "feedbackMessages",
+                      CoachingMessageCatalog.feedbackMessages(style)))));
     } catch (Exception ex) {
       socket.close(CloseStatus.POLICY_VIOLATION);
     }
@@ -127,26 +139,38 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
       String fallback,
       JsonNode message,
       CoachingStyle style,
-      long sequence) {
+      long sequence,
+      String exerciseName) {
     String text = fallback;
-    AtomicBoolean inFlight = (AtomicBoolean) socket.getAttributes().get("gptInFlight");
+    boolean isSetFeedback = "SET_FEEDBACK".equals(event);
+    boolean isRepFeedback = "REP_FEEDBACK".equals(event);
+    Map<String, Integer> errorCounts =
+        isSetFeedback ? CoachingMessageCatalog.validatedErrorCounts(message) : Map.of();
+    String code =
+        isSetFeedback
+            ? CoachingMessageCatalog.primaryFeedbackCode(message)
+            : CoachingMessageCatalog.normalizeCode(message.path("feedbackCode").asText(""));
+    if (isSetFeedback && code == null) code = "GOOD_FORM";
+    String finding = code == null ? null : CoachingMessageCatalog.finding(code);
+    AtomicBoolean inFlight = inFlightFlag(socket, isSetFeedback);
     boolean generating =
-        (event.equals("SET_FEEDBACK") || event.equals("REP_FEEDBACK"))
+        (isSetFeedback || isRepFeedback)
             && feedback.configured()
-            && CoachingMessageCatalog.finding(message.path("feedbackCode").asText()) != null
+            && finding != null
             && inFlight.compareAndSet(false, true);
     try {
       if (generating) {
         try {
-          String code = message.path("feedbackCode").asText();
           text =
               feedback.generate(
                   event,
                   style,
                   code,
-                  CoachingMessageCatalog.finding(code),
+                  finding,
                   boundedInt(message.path("actualReps"), 1000),
-                  boundedInt(message.path("actualDurationSeconds"), 3600));
+                  boundedInt(message.path("actualDurationSeconds"), 3600),
+                  exerciseName,
+                  errorCounts);
         } catch (Exception ignored) {
           telemetry.fallback("openai");
           text = fallback;
@@ -194,6 +218,12 @@ public class CoachingWebSocketHandler extends TextWebSocketHandler {
     } finally {
       if (generating) inFlight.set(false);
     }
+  }
+
+  private static AtomicBoolean inFlightFlag(WebSocketSession socket, boolean isSetFeedback) {
+    String key = isSetFeedback ? "setGptInFlight" : "repGptInFlight";
+    return (AtomicBoolean)
+        socket.getAttributes().computeIfAbsent(key, ignored -> new AtomicBoolean());
   }
 
   private boolean current(WebSocketSession socket, long sequence) {

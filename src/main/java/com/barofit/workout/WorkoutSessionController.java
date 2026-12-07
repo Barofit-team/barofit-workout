@@ -28,6 +28,9 @@ public class WorkoutSessionController {
   private final WorkoutSessionService service;
   private final WeeklyWorkoutProgressService progress;
 
+  @org.springframework.beans.factory.annotation.Autowired
+  private WeeklyEngagementService engagement;
+
   public WorkoutSessionController(
       WorkoutSessionService service, WeeklyWorkoutProgressService progress) {
     this.service = service;
@@ -65,8 +68,9 @@ public class WorkoutSessionController {
       description =
           "현재 주간 목표 횟수를 기준으로 계산합니다. 이번 주가 미달성인 동안 지난주까지의 기록을 유지하고, 이번 주 달성 시 포함합니다. 완료 판정과 날짜 중복 제거는 주간 완료 기준을 따릅니다.")
   public WeeklyWorkoutProgressService.WeeklyStreakResult weeklyStreak(
-      @RequestParam int weeklyGoal, Principal principal) {
-    return progress.currentWeeklyStreak(user(principal), weeklyGoal);
+      @RequestParam int weeklyGoal, Principal principal, @AuthenticationPrincipal Jwt jwt) {
+    var state = engagement.read(user(principal), jwt.getTokenValue());
+    return new WeeklyWorkoutProgressService.WeeklyStreakResult(state.asOf(), state.streakWeeks());
   }
 
   @PutMapping("/{sessionId}")

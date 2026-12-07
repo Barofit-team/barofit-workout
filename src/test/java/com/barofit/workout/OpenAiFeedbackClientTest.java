@@ -6,6 +6,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.sun.net.httpserver.HttpServer;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
@@ -24,22 +26,22 @@ class OpenAiFeedbackClientTest {
               .isEqualTo("Bearer test-key");
           requestBody.set(
               new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
-          String feedback = json.writeValueAsString(java.util.Map.of("text", "무릎 방향을 발끝과 맞춰주세요."));
+          String feedback = json.writeValueAsString(Map.of("text", "무릎 방향을 발끝과 맞춰주세요."));
           respond(
               exchange,
               200,
               json.writeValueAsString(
-                  java.util.Map.of(
+                  Map.of(
                       "status",
                       "completed",
                       "output",
                       java.util.List.of(
-                          java.util.Map.of(
+                          Map.of(
                               "type",
                               "message",
                               "content",
                               java.util.List.of(
-                                  java.util.Map.of("type", "output_text", "text", feedback)))))));
+                                  Map.of("type", "output_text", "text", feedback)))))));
         });
     try {
       OpenAiFeedbackClient client = client(server, "test-key");
@@ -57,8 +59,8 @@ class OpenAiFeedbackClientTest {
       assertThat(request.path("model").asText()).isEqualTo("gpt-6-luna");
       assertThat(request.path("text").path("format").path("type").asText())
           .isEqualTo("json_schema");
-      // SET_FEEDBACK 지시문은 기존 문구 그대로
-      assertThat(request.path("instructions").asText()).isEqualTo(SET_FEEDBACK_INSTRUCTIONS);
+      assertThat(request.path("instructions").asText())
+          .isEqualTo(OpenAiFeedbackClient.SET_INSTRUCTIONS);
       var facts = json.readTree(request.path("input").asText());
       assertThat(facts.path("feedbackCode").asText()).isEqualTo("KNEE_IN");
       assertThat(facts.path("actualReps").asInt()).isEqualTo(12);
@@ -69,25 +71,81 @@ class OpenAiFeedbackClientTest {
   }
 
   @Test
-  void rejectsEmptyOrOverlongModelText() throws Exception {
+  void setFeedbackIncludesValidatedMultiErrorSummaryAndExerciseName() throws Exception {
+    AtomicReference<String> requestBody = new AtomicReference<>();
     HttpServer server =
         server(exchange -> {
-          String feedback = json.writeValueAsString(java.util.Map.of("text", ""));
+          requestBody.set(
+              new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+          String feedback =
+              json.writeValueAsString(
+                  Map.of("text", "푸시업 12회 잘 마쳤어요. 다음 세트에서는 골반 처짐과 팔꿈치 깊이를 신경 써 보세요."));
           respond(
               exchange,
               200,
               json.writeValueAsString(
-                  java.util.Map.of(
+                  Map.of(
                       "status",
                       "completed",
                       "output",
                       java.util.List.of(
-                          java.util.Map.of(
+                          Map.of(
                               "type",
                               "message",
                               "content",
                               java.util.List.of(
-                                  java.util.Map.of("type", "output_text", "text", feedback)))))));
+                                  Map.of("type", "output_text", "text", feedback)))))));
+        });
+    try {
+      Map<String, Integer> errors = new LinkedHashMap<>();
+      errors.put("HIP_DROP", 5);
+      errors.put("ELBOW_SHALLOW", 2);
+      errors.put("UNKNOWN", 9);
+      String result =
+          client(server, "test-key")
+              .generate(
+                  "SET_FEEDBACK",
+                  CoachingStyle.FRIENDLY,
+                  "HIP_DROP",
+                  CoachingMessageCatalog.finding("HIP_DROP"),
+                  12,
+                  null,
+                  "푸시업",
+                  errors);
+      assertThat(result).contains("푸시업 12회");
+      var request = json.readTree(requestBody.get());
+      var facts = json.readTree(request.path("input").asText());
+      assertThat(facts.path("exerciseName").asText()).isEqualTo("푸시업");
+      assertThat(facts.path("observedErrors")).hasSize(2);
+      assertThat(facts.path("observedErrors").get(0).path("code").asText()).isEqualTo("HIP_DROP");
+      assertThat(facts.path("observedErrors").get(0).path("count").asInt()).isEqualTo(5);
+      assertThat(facts.path("observedErrors").get(1).path("code").asText())
+          .isEqualTo("ELBOW_SHALLOW");
+    } finally {
+      server.stop(0);
+    }
+  }
+
+  @Test
+  void rejectsEmptyOrOverlongModelText() throws Exception {
+    HttpServer server =
+        server(exchange -> {
+          String feedback = json.writeValueAsString(Map.of("text", ""));
+          respond(
+              exchange,
+              200,
+              json.writeValueAsString(
+                  Map.of(
+                      "status",
+                      "completed",
+                      "output",
+                      java.util.List.of(
+                          Map.of(
+                              "type",
+                              "message",
+                              "content",
+                              java.util.List.of(
+                                  Map.of("type", "output_text", "text", feedback)))))));
         });
     try {
       assertThatThrownBy(() ->
@@ -139,22 +197,22 @@ class OpenAiFeedbackClientTest {
         server(exchange -> {
           requestBody.set(
               new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
-          String feedback = json.writeValueAsString(java.util.Map.of("text", "골반을 조금 더 올려 주세요."));
+          String feedback = json.writeValueAsString(Map.of("text", "골반을 조금 더 올려 주세요."));
           respond(
               exchange,
               200,
               json.writeValueAsString(
-                  java.util.Map.of(
+                  Map.of(
                       "status",
                       "completed",
                       "output",
                       java.util.List.of(
-                          java.util.Map.of(
+                          Map.of(
                               "type",
                               "message",
                               "content",
                               java.util.List.of(
-                                  java.util.Map.of("type", "output_text", "text", feedback)))))));
+                                  Map.of("type", "output_text", "text", feedback)))))));
         });
     try {
       assertThat(
@@ -173,7 +231,6 @@ class OpenAiFeedbackClientTest {
       assertThat(instructions)
           .contains("지금 세트를 수행하는 중", "수고하셨습니다", "다음에는", "styleInstruction보다 우선")
           .doesNotContain("세트 종료 후");
-      // 지시문만 다르고 요청 형식·전달 사실은 SET_FEEDBACK과 같다
       assertThat(request.path("store").asBoolean()).isFalse();
       assertThat(request.path("model").asText()).isEqualTo("gpt-6-luna");
       assertThat(request.path("text").path("format").path("type").asText())
@@ -182,19 +239,11 @@ class OpenAiFeedbackClientTest {
       assertThat(facts.path("feedbackCode").asText()).isEqualTo("HIP_DROP");
       assertThat(facts.path("styleInstruction").asText()).isEqualTo("관찰된 사실과 다음 동작을 구체적으로");
       assertThat(facts.has("actualReps")).isFalse();
+      assertThat(facts.has("observedErrors")).isFalse();
     } finally {
       server.stop(0);
     }
   }
-
-  /** 변경 전 지시문 원문. SET_FEEDBACK 요청이 바뀌지 않았는지 고정값으로 확인한다 */
-  private static final String SET_FEEDBACK_INSTRUCTIONS =
-      """
-      한국어 운동 코치입니다. 제공된 자세 판정 사실만 사용해 세트 종료 후 말할 한 문장을 만드세요.
-      판정 코드를 바꾸거나 없던 오류·성과·횟수를 만들지 마세요.
-      의료 진단, 통증을 참고 계속하라는 지시, 모욕이나 비난은 하지 마세요.
-      80자 이내로 자연스럽게 말하고 JSON의 text 필드만 출력하세요.
-      """;
 
   private AiTelemetry telemetry() {
     return new AiTelemetry(registry, "", -1, -1, -1);

@@ -73,18 +73,21 @@ public class WeeklyEngagementService {
 
   @Transactional
   public State visit(UUID user, String token) {
-    var profile = identity.fetch(user, token);
+    // Lock first: a goal fetched before waiting could overwrite a newer one.
     lock(user);
+    var profile = identity.fetch(user, token);
     db.update(
-        "INSERT INTO workout.engagement_account(user_id,joined_on,weekly_goal) VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET weekly_goal=excluded.weekly_goal",
+        "INSERT INTO workout.engagement_account(user_id,joined_on,weekly_goal) VALUES (?,?,?) ON CONFLICT DO NOTHING",
         user,
         profile.joinedOn(),
         profile.goal());
+    // Pin weeks up to the current one to the old goal before a changed goal is stored.
+    reconcile(user);
     db.update(
-        "UPDATE workout.engagement_account SET last_seen_at=? WHERE user_id=?",
+        "UPDATE workout.engagement_account SET weekly_goal=?,last_seen_at=? WHERE user_id=?",
+        profile.goal(),
         Timestamp.from(now(user)),
         user);
-    reconcile(user);
     return state(user);
   }
 

@@ -30,14 +30,12 @@ class CoachingWebSocketHandlerTest {
     var json = new ObjectMapper();
     var decoder = mock(JwtDecoder.class);
     var sessions = mock(WorkoutSessionService.class);
-    var profiles = mock(CoachingProfileClient.class);
     var socket = mock(WebSocketSession.class);
     var user = UUID.randomUUID();
     var session = UUID.randomUUID();
     var jwt = mock(org.springframework.security.oauth2.jwt.Jwt.class);
     when(jwt.getSubject()).thenReturn(user.toString());
     when(decoder.decode("tok")).thenReturn(jwt);
-    when(profiles.style(user, "tok")).thenReturn(CoachingStyle.CALM);
     when(socket.getAttributes()).thenReturn(new HashMap<>());
     var sent = new java.util.concurrent.atomic.AtomicReference<String>();
     doAnswer(
@@ -52,7 +50,6 @@ class CoachingWebSocketHandlerTest {
             decoder,
             sessions,
             mock(ElevenLabsClient.class),
-            profiles,
             mock(OpenAiFeedbackClient.class),
             json,
             mock(AiTelemetry.class));
@@ -86,7 +83,6 @@ class CoachingWebSocketHandlerTest {
     var feedback = configuredFeedback();
     when(feedback.generate(
             eq("REP_FEEDBACK"),
-            any(),
             eq("HIP_DROP"),
             anyString(),
             nullable(Integer.class),
@@ -105,7 +101,6 @@ class CoachingWebSocketHandlerTest {
     verify(feedback)
         .generate(
             eq("REP_FEEDBACK"),
-            eq(CoachingStyle.CALM),
             eq("HIP_DROP"),
             eq(CoachingMessageCatalog.finding("HIP_DROP")),
             isNull(),
@@ -119,7 +114,6 @@ class CoachingWebSocketHandlerTest {
     var feedback = configuredFeedback();
     when(feedback.generate(
             eq("REP_FEEDBACK"),
-            any(),
             eq("TRUNK_LEAN"),
             anyString(),
             nullable(Integer.class),
@@ -136,7 +130,6 @@ class CoachingWebSocketHandlerTest {
     verify(feedback)
         .generate(
             eq("REP_FEEDBACK"),
-            eq(CoachingStyle.CALM),
             eq("TRUNK_LEAN"),
             eq(CoachingMessageCatalog.finding("TRUNK_LEAN")),
             isNull(),
@@ -148,7 +141,7 @@ class CoachingWebSocketHandlerTest {
   @Test
   void repFeedbackFallsBackToCatalogWhenGenerationFails() throws Exception {
     var feedback = configuredFeedback();
-    when(feedback.generate(any(), any(), any(), any(), any(), any(), any(), anyMap()))
+    when(feedback.generate(any(), any(), any(), any(), any(), any(), anyMap()))
         .thenThrow(new java.io.IOException("unavailable"));
     var payload =
         coach(
@@ -158,7 +151,6 @@ class CoachingWebSocketHandlerTest {
     assertThat(payload.path("text").asText())
         .isEqualTo(
             CoachingMessageCatalog.text(
-                CoachingStyle.CALM,
                 "REP_FEEDBACK",
                 new ObjectMapper().readTree("{\"feedbackCode\":\"HIP_DROP\"}"),
                 new ObjectMapper().readTree("{}")));
@@ -168,7 +160,7 @@ class CoachingWebSocketHandlerTest {
   @Test
   void setFeedbackSynthesizesMultipleErrorCountsAndExerciseName() throws Exception {
     var feedback = configuredFeedback();
-    when(feedback.generate(any(), any(), any(), any(), any(), any(), any(), anyMap()))
+    when(feedback.generate(any(), any(), any(), any(), any(), any(), anyMap()))
         .thenReturn("스쿼트 10회 잘 마쳤어요. 깊이와 상체 균형을 함께 신경 써 보세요.");
     var payload =
         coach(
@@ -181,7 +173,6 @@ class CoachingWebSocketHandlerTest {
     verify(feedback)
         .generate(
             eq("SET_FEEDBACK"),
-            eq(CoachingStyle.CALM),
             eq("SQUAT_SHALLOW"),
             eq(CoachingMessageCatalog.finding("SQUAT_SHALLOW")),
             eq(10),
@@ -193,7 +184,7 @@ class CoachingWebSocketHandlerTest {
   @Test
   void setFeedbackWithoutErrorsDefaultsToGoodFormAndCallsGenerator() throws Exception {
     var feedback = configuredFeedback();
-    when(feedback.generate(any(), any(), any(), any(), any(), any(), any(), anyMap()))
+    when(feedback.generate(any(), any(), any(), any(), any(), any(), anyMap()))
         .thenReturn("스쿼트 12회를 안정적인 자세로 완주했어요.");
     var payload =
         coach(
@@ -204,7 +195,6 @@ class CoachingWebSocketHandlerTest {
     verify(feedback)
         .generate(
             eq("SET_FEEDBACK"),
-            eq(CoachingStyle.CALM),
             eq("GOOD_FORM"),
             eq(CoachingMessageCatalog.finding("GOOD_FORM")),
             eq(12),
@@ -216,7 +206,7 @@ class CoachingWebSocketHandlerTest {
   @Test
   void setFeedbackIsNotBlockedByInFlightRepFeedback() throws Exception {
     var feedback = configuredFeedback();
-    when(feedback.generate(any(), any(), any(), any(), any(), any(), any(), anyMap()))
+    when(feedback.generate(any(), any(), any(), any(), any(), any(), anyMap()))
         .thenReturn("한 세트를 잘 마쳤어요.");
     var payload =
         coach(
@@ -228,7 +218,6 @@ class CoachingWebSocketHandlerTest {
     verify(feedback)
         .generate(
             eq("SET_FEEDBACK"),
-            eq(CoachingStyle.CALM),
             eq("SQUAT_SHALLOW"),
             anyString(),
             eq(10),
@@ -246,11 +235,11 @@ class CoachingWebSocketHandlerTest {
   private void verifyCorrelation(boolean failSynthesis) throws Exception {
     var payload =
         coach(
-            "{\"type\":\"COACH_EVENT\",\"eventType\":\"WORKOUT_START\",\"requestId\":\"phase-2-request-7\"}",
+            "{\"type\":\"COACH_EVENT\",\"eventType\":\"WORKOUT_FINISH\",\"requestId\":\"phase-2-request-7\"}",
             mock(OpenAiFeedbackClient.class),
             failSynthesis);
     assertThat(payload.path("requestId").asText()).isEqualTo("phase-2-request-7");
-    assertThat(payload.path("type").asText()).isEqualTo("WORKOUT_START");
+    assertThat(payload.path("type").asText()).isEqualTo("WORKOUT_FINISH");
     assertThat(payload.path("text").asText()).isNotBlank();
     assertThat(payload.has("audioBase64")).isEqualTo(!failSynthesis);
   }
@@ -276,7 +265,6 @@ class CoachingWebSocketHandlerTest {
     var attributes = new HashMap<String, Object>();
     attributes.put("userId", user);
     attributes.put("sessionId", session);
-    attributes.put("coachingStyle", CoachingStyle.CALM);
     attributes.put("coachingSequence", new AtomicLong());
     attributes.put("repGptInFlight", new AtomicBoolean(repAlreadyInFlight));
     attributes.put("setGptInFlight", new AtomicBoolean(false));
@@ -310,13 +298,7 @@ class CoachingWebSocketHandlerTest {
         .sendMessage(any(TextMessage.class));
     var handler =
         new CoachingWebSocketHandler(
-            mock(JwtDecoder.class),
-            sessions,
-            audio,
-            mock(CoachingProfileClient.class),
-            feedback,
-            json,
-            mock(AiTelemetry.class));
+            mock(JwtDecoder.class), sessions, audio, feedback, json, mock(AiTelemetry.class));
     try {
       handler.handleTextMessage(socket, new TextMessage(message));
       assertThat(received.await(5, TimeUnit.SECONDS)).isTrue();

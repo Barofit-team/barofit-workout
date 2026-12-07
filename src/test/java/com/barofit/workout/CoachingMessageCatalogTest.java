@@ -10,30 +10,17 @@ class CoachingMessageCatalogTest {
   private final ObjectMapper json = new ObjectMapper();
 
   @Test
-  void sameAssessmentCodeProducesDifferentStyleText() {
+  void assessmentCodeProducesSingleCalmText() {
     var event = json.readTree("{\"feedbackCode\":\"KNEE_IN\"}");
     var snapshot = json.readTree("{}");
-    String friendly =
-        CoachingMessageCatalog.text(CoachingStyle.FRIENDLY, "REP_FEEDBACK", event, snapshot);
-    String calm = CoachingMessageCatalog.text(CoachingStyle.CALM, "REP_FEEDBACK", event, snapshot);
-    String sparta =
-        CoachingMessageCatalog.text(CoachingStyle.SPARTA, "REP_FEEDBACK", event, snapshot);
-    String analytical =
-        CoachingMessageCatalog.text(CoachingStyle.ANALYTICAL, "REP_FEEDBACK", event, snapshot);
-    assertThat(friendly).contains("무릎", "발끝");
-    assertThat(calm).contains("무릎", "발끝");
-    assertThat(sparta).contains("무릎", "발끝");
-    assertThat(analytical).contains("무릎", "발끝");
-    assertThat(new java.util.HashSet<>(List.of(friendly, calm, sparta, analytical))).hasSize(4);
-    assertThat(CoachingMessageCatalog.text(CoachingStyle.CALM, "SET_FEEDBACK", event, snapshot))
+    assertThat(CoachingMessageCatalog.text("REP_FEEDBACK", event, snapshot)).contains("무릎", "발끝");
+    assertThat(CoachingMessageCatalog.text("SET_FEEDBACK", event, snapshot))
         .startsWith("한 세트를 마쳤습니다.");
     assertThat(
             CoachingMessageCatalog.text(
-                CoachingStyle.CALM,
-                "REP_FEEDBACK",
-                json.readTree("{\"feedbackCode\":\"UNKNOWN\"}"),
-                snapshot))
+                "REP_FEEDBACK", json.readTree("{\"feedbackCode\":\"UNKNOWN\"}"), snapshot))
         .isNull();
+    assertThat(CoachingMessageCatalog.text("WORKOUT_START", event, snapshot)).isNull();
   }
 
   @Test
@@ -103,13 +90,11 @@ class CoachingMessageCatalogTest {
     for (String code : poseCodes) {
       assertThat(CoachingMessageCatalog.finding(code)).as("finding for %s", code).isNotBlank();
       var event = json.readTree("{\"feedbackCode\":\"" + code + "\"}");
-      for (CoachingStyle style : CoachingStyle.values()) {
-        assertThat(CoachingMessageCatalog.text(style, "REP_FEEDBACK", event, snapshot))
-            .as("REP_FEEDBACK text for %s / %s", code, style)
-            .isNotBlank();
-      }
+      assertThat(CoachingMessageCatalog.text("REP_FEEDBACK", event, snapshot))
+          .as("REP_FEEDBACK text for %s", code)
+          .isNotBlank();
     }
-    var map = CoachingMessageCatalog.feedbackMessages(CoachingStyle.CALM);
+    var map = CoachingMessageCatalog.feedbackMessages();
     assertThat(map)
         .containsKeys(
             "HIP_DROP", "HIP_RAISE", "HIP_HIGH", "SQUAT_SHALLOW", "TRUNK_LEAN", "LEFT_LEG_HIGH");
@@ -143,25 +128,42 @@ class CoachingMessageCatalogTest {
   }
 
   @Test
-  void introUsesTrustedSnapshotAndAddsStyle() {
+  void introUsesTrustedSnapshotAndInsertsDirectionAfterOpening() {
     var snapshot =
         json.readTree(
             """
-            {"exercises":[{"exerciseId":"push-up","name":"푸시업","introTtsText":"손을 어깨 너비로 짚으세요."}]}
+            {"exercises":[
+              {"exerciseId":"push-up","name":"푸시업","introTtsText":"손을 어깨 너비로 짚으세요."},
+              {"exerciseId":"squat","name":"스쿼트","introTtsText":"스쿼트를 시작할게요. 발을 어깨너비로 벌려 주세요."},
+              {"exerciseId":"jumping-jack","name":"점핑잭","introTtsText":"점핑잭 운동을 시작할게요. 양팔을 벌리며 점프하세요."}
+            ]}
             """);
-    var event = json.readTree("{\"exerciseId\":\"push-up\"}");
     assertThat(
-            CoachingMessageCatalog.text(CoachingStyle.FRIENDLY, "EXERCISE_START", event, snapshot))
-        .contains("지금 운동을 시작할게요", "손을 어깨 너비로 짚으세요");
-    assertThat(CoachingMessageCatalog.text(CoachingStyle.SPARTA, "EXERCISE_START", event, snapshot))
-        .contains("자세를 잡으세요", "손을 어깨 너비로 짚으세요");
+            CoachingMessageCatalog.text(
+                "EXERCISE_START",
+                json.readTree("{\"exerciseId\":\"push-up\",\"bodyView\":\"side\"}"),
+                snapshot))
+        .isEqualTo("푸시업을 시작할게요. 측면을 바라봐 주세요. 손을 어깨 너비로 짚으세요.");
+    assertThat(
+            CoachingMessageCatalog.text(
+                "EXERCISE_START",
+                json.readTree("{\"exerciseId\":\"squat\",\"bodyView\":\"side\"}"),
+                snapshot))
+        .isEqualTo("스쿼트를 시작할게요. 측면을 바라봐 주세요. 발을 어깨너비로 벌려 주세요.");
+    assertThat(
+            CoachingMessageCatalog.text(
+                "EXERCISE_START",
+                json.readTree("{\"exerciseId\":\"jumping-jack\",\"bodyView\":\"front\"}"),
+                snapshot))
+        .isEqualTo("점핑잭 운동을 시작할게요. 정면을 바라봐 주세요. 양팔을 벌리며 점프하세요.");
+    assertThat(
+            CoachingMessageCatalog.text(
+                "EXERCISE_START", json.readTree("{\"exerciseId\":\"squat\"}"), snapshot))
+        .isEqualTo("스쿼트를 시작할게요. 발을 어깨너비로 벌려 주세요.");
     assertThat(CoachingMessageCatalog.exerciseName("pushup", snapshot)).isEqualTo("푸시업");
     assertThat(
             CoachingMessageCatalog.text(
-                CoachingStyle.CALM,
-                "EXERCISE_START",
-                json.readTree("{\"exerciseId\":\"unknown\"}"),
-                snapshot))
+                "EXERCISE_START", json.readTree("{\"exerciseId\":\"unknown\"}"), snapshot))
         .isNull();
   }
 }

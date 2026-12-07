@@ -76,7 +76,8 @@ public class OpenAiFeedbackClient {
       Integer actualReps,
       Integer actualDurationSeconds)
       throws IOException, InterruptedException {
-    return generate(event, feedbackCode, finding, actualReps, actualDurationSeconds, null, Map.of());
+    return generate(
+        event, feedbackCode, finding, actualReps, actualDurationSeconds, null, Map.of());
   }
 
   /** 세트 종료 시 복수 오류 빈도(errorCounts)와 종목명(exerciseName)까지 함께 전달하는 생성 메서드 */

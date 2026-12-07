@@ -47,11 +47,7 @@ class OpenAiFeedbackClientTest {
       OpenAiFeedbackClient client = client(server, "test-key");
       assertThat(
               client.generate(
-                  "SET_FEEDBACK",
-                  "KNEE_IN",
-                  CoachingMessageCatalog.finding("KNEE_IN"),
-                  12,
-                  null))
+                  "SET_FEEDBACK", "KNEE_IN", CoachingMessageCatalog.finding("KNEE_IN"), 12, null))
           .isEqualTo("무릎 방향을 발끝과 맞춰주세요.");
       var request = json.readTree(requestBody.get());
       assertThat(request.path("store").asBoolean()).isFalse();
@@ -182,8 +178,7 @@ class OpenAiFeedbackClientTest {
     OpenAiFeedbackClient client =
         new OpenAiFeedbackClient(json, "", "gpt-6-luna", "http://127.0.0.1:1", telemetry());
     assertThat(client.configured()).isFalse();
-    assertThatThrownBy(() ->
-            client.generate("REP_FEEDBACK", "KNEE_IN", "무릎 안쪽 이동", null, null))
+    assertThatThrownBy(() -> client.generate("REP_FEEDBACK", "KNEE_IN", "무릎 안쪽 이동", null, null))
         .isInstanceOf(java.io.IOException.class);
   }
 

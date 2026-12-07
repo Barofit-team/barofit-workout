@@ -298,12 +298,7 @@ class CoachingWebSocketHandlerTest {
         .sendMessage(any(TextMessage.class));
     var handler =
         new CoachingWebSocketHandler(
-            mock(JwtDecoder.class),
-            sessions,
-            audio,
-            feedback,
-            json,
-            mock(AiTelemetry.class));
+            mock(JwtDecoder.class), sessions, audio, feedback, json, mock(AiTelemetry.class));
     try {
       handler.handleTextMessage(socket, new TextMessage(message));
       assertThat(received.await(5, TimeUnit.SECONDS)).isTrue();

@@ -28,6 +28,7 @@ class WeeklyEngagementIntegrationTest {
   @Autowired JdbcTemplate db;
   @Autowired org.springframework.transaction.PlatformTransactionManager transactionManager;
   @MockitoBean EngagementPushClient push;
+  @MockitoBean EngagementIdentityClient identity;
   UUID user;
   LocalDate monday = LocalDate.of(2026, 12, 7);
 
@@ -218,6 +219,144 @@ class WeeklyEngagementIntegrationTest {
     assertThat(s.weeks().get(1).weeklyGoal()).isEqualTo(3);
     assertThat(s.weeks().getFirst().weeklyGoal()).isEqualTo(6);
     assertThat(s.streakWeeks()).isZero();
+  }
+
+  @Test
+  void changedGoalAppliesFromNextWeekEvenWhenChangedBeforeThisWeeksFirstVisit() {
+    for (int changed : new int[] {3, 5}) {
+      user = UUID.randomUUID();
+      account(monday.minusWeeks(1), monday.plusDays(2));
+      db.update("UPDATE workout.engagement_account SET weekly_goal=4 WHERE user_id=?", user);
+      for (int i = 0; i < 3; i++)
+        db.update(
+            "INSERT INTO workout.engagement_day(user_id,workout_date) VALUES (?,?)",
+            user,
+            monday.plusDays(i));
+      when(identity.fetch(user, "test-token"))
+          .thenReturn(new EngagementIdentityClient.Profile(monday.minusWeeks(1), changed));
+
+      service.visit(user, "test-token");
+      var s = service.visit(user, "test-token");
+      assertThat(s.weeks().getFirst().weeklyGoal()).isEqualTo(4);
+      assertThat(s.weeks().getFirst().achieved()).isFalse();
+      assertThat(s.streakWeeks()).isZero();
+      assertThat(s.shields()).isZero();
+      assertThat(s.celebrations()).isEmpty();
+
+      time(monday.plusWeeks(1));
+      var next = state();
+      assertThat(next.weeks().getFirst().weeklyGoal()).isEqualTo(changed);
+      assertThat(next.weeks().get(1).weeklyGoal()).isEqualTo(4);
+    }
+  }
+
+  void profileGoal(int goal) {
+    when(identity.fetch(user, "test-token"))
+        .thenReturn(new EngagementIdentityClient.Profile(monday.minusWeeks(1), goal));
+  }
+
+  int accountGoal() {
+    return db.queryForObject(
+        "SELECT weekly_goal FROM workout.engagement_account WHERE user_id=?", Integer.class, user);
+  }
+
+  @Test
+  void identityFailureKeepsStoredGoal() {
+    account(monday.minusWeeks(1), monday);
+    when(identity.fetch(user, "test-token"))
+        .thenThrow(new org.springframework.web.client.ResourceAccessException("down"));
+    assertThatThrownBy(() -> service.visit(user, "test-token"))
+        .isInstanceOf(org.springframework.web.client.ResourceAccessException.class);
+    assertThat(accountGoal()).isEqualTo(3);
+    assertThat(state().weeks().getFirst().weeklyGoal()).isEqualTo(3);
+    reset(identity);
+    profileGoal(5);
+    service.visit(user, "test-token");
+    assertThat(accountGoal()).isEqualTo(5);
+  }
+
+  @Test
+  void repeatedChangesUseTheLastGoalAtTheKoreanWeekBoundary() {
+    account(monday.minusWeeks(1), monday);
+    db.update("UPDATE workout.engagement_account SET weekly_goal=4 WHERE user_id=?", user);
+    var nextMonday = monday.plusWeeks(1).atStartOfDay(WeeklyEngagementPolicy.SEOUL).toInstant();
+    for (int goal : new int[] {4, 3, 5}) {
+      profileGoal(goal);
+      if (goal == 5)
+        db.update(
+            "UPDATE workout.engagement_account SET demo_now=? WHERE user_id=?",
+            Timestamp.from(nextMonday.minusSeconds(1)),
+            user);
+      assertThat(service.visit(user, "test-token").weeks().getFirst().weeklyGoal()).isEqualTo(4);
+    }
+    db.update(
+        "UPDATE workout.engagement_account SET demo_now=? WHERE user_id=?",
+        Timestamp.from(nextMonday),
+        user);
+    var s = state();
+    assertThat(s.weeks().getFirst().weekStart()).isEqualTo(monday.plusWeeks(1));
+    assertThat(s.weeks().getFirst().weeklyGoal()).isEqualTo(5);
+    assertThat(s.weeks().get(1).weeklyGoal()).isEqualTo(4);
+  }
+
+  @Test
+  void slowOlderVisitCannotOverwriteNewerGoal() throws Exception {
+    account(monday.minusWeeks(1), monday);
+    var fetching = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var calls = new java.util.concurrent.atomic.AtomicInteger();
+    when(identity.fetch(user, "test-token"))
+        .thenAnswer(call -> {
+          boolean first = calls.getAndIncrement() == 0;
+          if (first) {
+            fetching.countDown();
+            assertThat(release.await(20, TimeUnit.SECONDS)).isTrue();
+          }
+          return new EngagementIdentityClient.Profile(monday.minusWeeks(1), first ? 4 : 5);
+        });
+    try (var executor = Executors.newFixedThreadPool(2)) {
+      var older = executor.submit(() -> service.visit(user, "test-token"));
+      assertThat(fetching.await(20, TimeUnit.SECONDS)).isTrue();
+      var newer = executor.submit(() -> service.visit(user, "test-token"));
+      try {
+        assertThatThrownBy(() -> newer.get(1, TimeUnit.SECONDS))
+            .isInstanceOf(TimeoutException.class);
+      } finally {
+        release.countDown();
+      }
+      older.get(20, TimeUnit.SECONDS);
+      newer.get(20, TimeUnit.SECONDS);
+    }
+    assertThat(accountGoal()).isEqualTo(5);
+  }
+
+  @Test
+  void changedGoalDoesNotAlterThisWeeksStreakOrShieldSettlement() {
+    for (int changed : new int[] {3, 5}) {
+      for (boolean shield : new boolean[] {true, false}) {
+        user = UUID.randomUUID();
+        account(monday.minusWeeks(1), monday.plusDays(2));
+        db.update("UPDATE workout.engagement_account SET weekly_goal=4 WHERE user_id=?", user);
+        if (shield) initialShields();
+        for (int i = 0; i < 3; i++) service.completed(user, monday.plusDays(i));
+        profileGoal(changed);
+        service.visit(user, "test-token");
+
+        time(monday.plusWeeks(1));
+        var settled = state();
+        assertThat(settled.weeks().get(1).achieved()).isFalse();
+        assertThat(settled.weeks().get(1).protectedByShield()).isEqualTo(shield);
+        assertThat(settled.streakWeeks()).isEqualTo(shield ? 1 : 0);
+        assertThat(settled.shields()).isZero();
+
+        time(monday.plusWeeks(1).plusDays(changed - 1));
+        for (int i = 0; i < changed; i++) service.completed(user, monday.plusWeeks(1).plusDays(i));
+        var next = state();
+        assertThat(next.weeks().getFirst().achieved()).isTrue();
+        assertThat(next.streakWeeks()).isEqualTo(shield ? 2 : 1);
+        assertThat(next.shields()).isEqualTo(1);
+      }
+    }
   }
 
   @Test

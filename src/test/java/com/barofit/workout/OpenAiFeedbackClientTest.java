@@ -47,12 +47,7 @@ class OpenAiFeedbackClientTest {
       OpenAiFeedbackClient client = client(server, "test-key");
       assertThat(
               client.generate(
-                  "SET_FEEDBACK",
-                  CoachingStyle.CALM,
-                  "KNEE_IN",
-                  CoachingMessageCatalog.finding("KNEE_IN"),
-                  12,
-                  null))
+                  "SET_FEEDBACK", "KNEE_IN", CoachingMessageCatalog.finding("KNEE_IN"), 12, null))
           .isEqualTo("무릎 방향을 발끝과 맞춰주세요.");
       var request = json.readTree(requestBody.get());
       assertThat(request.path("store").asBoolean()).isFalse();
@@ -105,7 +100,6 @@ class OpenAiFeedbackClientTest {
           client(server, "test-key")
               .generate(
                   "SET_FEEDBACK",
-                  CoachingStyle.FRIENDLY,
                   "HIP_DROP",
                   CoachingMessageCatalog.finding("HIP_DROP"),
                   12,
@@ -152,7 +146,6 @@ class OpenAiFeedbackClientTest {
               client(server, "test-key")
                   .generate(
                       "SET_FEEDBACK",
-                      CoachingStyle.FRIENDLY,
                       "GOOD_FORM",
                       CoachingMessageCatalog.finding("GOOD_FORM"),
                       null,
@@ -169,7 +162,7 @@ class OpenAiFeedbackClientTest {
     try {
       assertThatThrownBy(() ->
               client(server, "test-key")
-                  .generate("REP_FEEDBACK", CoachingStyle.CALM, "KNEE_IN", "무릎 안쪽 이동", null, null))
+                  .generate("REP_FEEDBACK", "KNEE_IN", "무릎 안쪽 이동", null, null))
           .isInstanceOf(java.io.IOException.class);
       assertThat(registry.get("barofit.ai.request").tag("outcome", "rate_limited").timer().count())
           .isEqualTo(1);
@@ -185,8 +178,7 @@ class OpenAiFeedbackClientTest {
     OpenAiFeedbackClient client =
         new OpenAiFeedbackClient(json, "", "gpt-6-luna", "http://127.0.0.1:1", telemetry());
     assertThat(client.configured()).isFalse();
-    assertThatThrownBy(() ->
-            client.generate("REP_FEEDBACK", CoachingStyle.CALM, "KNEE_IN", "무릎 안쪽 이동", null, null))
+    assertThatThrownBy(() -> client.generate("REP_FEEDBACK", "KNEE_IN", "무릎 안쪽 이동", null, null))
         .isInstanceOf(java.io.IOException.class);
   }
 
@@ -219,7 +211,6 @@ class OpenAiFeedbackClientTest {
               client(server, "test-key")
                   .generate(
                       "REP_FEEDBACK",
-                      CoachingStyle.ANALYTICAL,
                       "HIP_DROP",
                       CoachingMessageCatalog.finding("HIP_DROP"),
                       null,
@@ -229,7 +220,7 @@ class OpenAiFeedbackClientTest {
       String instructions = request.path("instructions").asText();
       assertThat(instructions).isEqualTo(OpenAiFeedbackClient.REP_INSTRUCTIONS);
       assertThat(instructions)
-          .contains("지금 세트를 수행하는 중", "수고하셨습니다", "다음에는", "styleInstruction보다 우선")
+          .contains("지금 세트를 수행하는 중", "수고하셨습니다", "다음에는")
           .doesNotContain("세트 종료 후");
       assertThat(request.path("store").asBoolean()).isFalse();
       assertThat(request.path("model").asText()).isEqualTo("gpt-6-luna");
@@ -237,7 +228,8 @@ class OpenAiFeedbackClientTest {
           .isEqualTo("json_schema");
       var facts = json.readTree(request.path("input").asText());
       assertThat(facts.path("feedbackCode").asText()).isEqualTo("HIP_DROP");
-      assertThat(facts.path("styleInstruction").asText()).isEqualTo("관찰된 사실과 다음 동작을 구체적으로");
+      assertThat(facts.has("coachingStyle")).isFalse();
+      assertThat(facts.has("styleInstruction")).isFalse();
       assertThat(facts.has("actualReps")).isFalse();
       assertThat(facts.has("observedErrors")).isFalse();
     } finally {

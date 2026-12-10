@@ -213,10 +213,19 @@ public class WorkoutSessionService {
   }
 
   private void replaceSets(UUID sessionId, List<SetResult> sets) {
-    jdbc.update("DELETE FROM workout.workout_set_result WHERE session_id=?", sessionId);
-    if (sets.isEmpty()) return;
-    // Keep the same atomic replace semantics while submitting one JDBC batch instead of N round
-    // trips.
+    if (sets.isEmpty()) {
+      jdbc.update("DELETE FROM workout.workout_set_result WHERE session_id=?", sessionId);
+      return;
+    }
+    // Preserve snapshot-replacement semantics without rewriting every already-synced result.
+    var retained = new java.util.ArrayList<Object>();
+    retained.add(sessionId);
+    sets.forEach(set -> retained.add(set.routineSetId()));
+    jdbc.update(
+        "DELETE FROM workout.workout_set_result WHERE session_id=? AND routine_set_id NOT IN ("
+            + String.join(",", java.util.Collections.nCopies(sets.size(), "?"))
+            + ")",
+        retained.toArray());
     List<Object[]> rows =
         sets.stream()
             .map(set ->
@@ -236,9 +245,20 @@ public class WorkoutSessionService {
             .toList();
     jdbc.batchUpdate(
         """
-        INSERT INTO workout.workout_set_result(session_id,routine_set_id,actual_reps,actual_duration_seconds,
+        INSERT INTO workout.workout_set_result AS stored(session_id,routine_set_id,actual_reps,actual_duration_seconds,
             feedback_codes,error_counts,feedback_text,model_version,reference_model_id,tracking_available_pct,completed_at)
         VALUES (?,?,?,?,?::jsonb,?::jsonb,?,?,?,?,?)
+        ON CONFLICT (session_id,routine_set_id) DO UPDATE SET
+          actual_reps=EXCLUDED.actual_reps,actual_duration_seconds=EXCLUDED.actual_duration_seconds,
+          feedback_codes=EXCLUDED.feedback_codes,error_counts=EXCLUDED.error_counts,
+          feedback_text=EXCLUDED.feedback_text,model_version=EXCLUDED.model_version,
+          reference_model_id=EXCLUDED.reference_model_id,tracking_available_pct=EXCLUDED.tracking_available_pct,
+          completed_at=EXCLUDED.completed_at
+        WHERE (stored.actual_reps,stored.actual_duration_seconds,stored.feedback_codes,stored.error_counts,
+          stored.feedback_text,stored.model_version,stored.reference_model_id,stored.tracking_available_pct,stored.completed_at)
+          IS DISTINCT FROM (EXCLUDED.actual_reps,EXCLUDED.actual_duration_seconds,EXCLUDED.feedback_codes,
+          EXCLUDED.error_counts,EXCLUDED.feedback_text,EXCLUDED.model_version,EXCLUDED.reference_model_id,
+          EXCLUDED.tracking_available_pct,EXCLUDED.completed_at)
         """,
         rows);
   }

@@ -446,7 +446,7 @@ class WorkoutSessionServiceTest {
   }
 
   @Test
-  void batchReplacementPreservesAllFieldsAndRemovesOldRows() {
+  void incrementalReplacementPreservesUnchangedRowsAndAppliesChangesAndRemovals() {
     UUID user = UUID.randomUUID(), session = UUID.randomUUID(), routine = UUID.randomUUID();
     Instant start = Instant.parse("2026-10-20T09:00:00Z");
     List<SetResult> sets =
@@ -485,6 +485,12 @@ class WorkoutSessionServiceTest {
             new SyncRequest(routine, snapshot, SessionStatus.ACTIVE, 1L, start, null, 30, sets),
             "test-token");
     assertThat(saved.sets()).containsExactlyInAnyOrderElementsOf(sets);
+    String rowBefore =
+        jdbc.queryForObject(
+            "SELECT ctid::text FROM workout.workout_set_result WHERE session_id=? AND routine_set_id=?",
+            String.class,
+            session,
+            sets.getFirst().routineSetId());
     var smaller = sets.subList(0, 3);
     assertThat(
             service
@@ -503,12 +509,51 @@ class WorkoutSessionServiceTest {
                 session))
         .isEqualTo(3);
     assertThat(
+            jdbc.queryForObject(
+                "SELECT ctid::text FROM workout.workout_set_result WHERE session_id=? AND routine_set_id=?",
+                String.class,
+                session,
+                sets.getFirst().routineSetId()))
+        .isEqualTo(rowBefore);
+    var first = sets.getFirst();
+    var changed =
+        new SetResult(
+            first.routineSetId(),
+            99,
+            null,
+            List.of("CORRECTED"),
+            Map.of("HIP_DROP", 2),
+            "updated",
+            "new-model",
+            null,
+            null,
+            first.completedAt());
+    var edited = List.of(changed, smaller.get(1), smaller.get(2));
+    assertThat(
             service
                 .sync(
                     user,
                     session,
                     new SyncRequest(
-                        routine, snapshot, SessionStatus.ACTIVE, 3L, start, null, 50, List.of()),
+                        routine, snapshot, SessionStatus.ACTIVE, 3L, start, null, 45, edited),
+                    "test-token")
+                .sets())
+        .containsExactlyInAnyOrderElementsOf(edited);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT ctid::text FROM workout.workout_set_result WHERE session_id=? AND routine_set_id=?",
+                String.class,
+                session,
+                first.routineSetId()))
+        .isNotEqualTo(rowBefore);
+
+    assertThat(
+            service
+                .sync(
+                    user,
+                    session,
+                    new SyncRequest(
+                        routine, snapshot, SessionStatus.ACTIVE, 4L, start, null, 50, List.of()),
                     "test-token")
                 .sets())
         .isEmpty();

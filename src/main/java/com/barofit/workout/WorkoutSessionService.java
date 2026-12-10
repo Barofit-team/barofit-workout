@@ -26,6 +26,11 @@ import tools.jackson.databind.ObjectMapper;
 
 @Service
 public class WorkoutSessionService {
+  private static final java.util.regex.Pattern FEEDBACK_CODE =
+      java.util.regex.Pattern.compile("[A-Z_]{1,50}");
+
+  private record PreparedSync(String snapshot, String hash) {}
+
   @org.springframework.beans.factory.annotation.Autowired
   private WeeklyEngagementService engagement;
 
@@ -48,11 +53,14 @@ public class WorkoutSessionService {
 
   public SessionResponse sync(
       UUID userId, UUID sessionId, SyncRequest request, String accessToken) {
+    validate(request);
+    // JSON encoding and hashing do not need a JDBC connection.
+    PreparedSync prepared =
+        new PreparedSync(stringify(request.routineSnapshot()), sha256(stringify(request)));
     // Preserve a caller-owned transaction; HTTP controllers use the short transaction path below.
     if (org.springframework.transaction.support.TransactionSynchronizationManager
         .isActualTransactionActive())
-      return syncInTransaction(userId, sessionId, request, accessToken, null);
-    validate(request);
+      return syncInTransaction(userId, sessionId, request, accessToken, null, prepared);
     boolean existing =
         Boolean.TRUE.equals(
             jdbc.queryForObject(
@@ -65,8 +73,8 @@ public class WorkoutSessionService {
             ? null
             : routines.fetch(
                 request.routineId(), request.routineSnapshot().path("type").asText(), accessToken);
-    return transactions.execute(
-        status -> syncInTransaction(userId, sessionId, request, accessToken, verifiedSource));
+    return transactions.execute(status ->
+        syncInTransaction(userId, sessionId, request, accessToken, verifiedSource, prepared));
   }
 
   private SessionResponse syncInTransaction(
@@ -74,13 +82,13 @@ public class WorkoutSessionService {
       UUID sessionId,
       SyncRequest request,
       String accessToken,
-      JsonNode verifiedSource) {
-    validate(request);
+      JsonNode verifiedSource,
+      PreparedSync prepared) {
     // Serialize all sessions of one user, including concurrent requests on different nodes.
     jdbc.queryForObject(
         "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", Object.class, userId.toString());
-    String snapshot = stringify(request.routineSnapshot());
-    String hash = sha256(stringify(request));
+    String snapshot = prepared.snapshot();
+    String hash = prepared.hash();
     int inserted =
         jdbc.update(
             """
@@ -279,24 +287,34 @@ public class WorkoutSessionService {
                   timestamp(set.completedAt())
                 })
             .toList();
-    jdbc.batchUpdate(
+    // One SQL statement for the bounded snapshot instead of one Execute per row.
+    // Values remain bound parameters; at most 100 sets / 1100 parameters are accepted.
+    String values =
+        String.join(
+            ",",
+            java.util.Collections.nCopies(rows.size(), "(?,?,?,?,?::jsonb,?::jsonb,?,?,?,?,?)"));
+    Object[] parameters = rows.stream().flatMap(java.util.Arrays::stream).toArray();
+    jdbc.update(
         """
         INSERT INTO workout.workout_set_result AS stored(session_id,routine_set_id,actual_reps,actual_duration_seconds,
             feedback_codes,error_counts,feedback_text,model_version,reference_model_id,tracking_available_pct,completed_at)
-        VALUES (?,?,?,?,?::jsonb,?::jsonb,?,?,?,?,?)
-        ON CONFLICT (session_id,routine_set_id) DO UPDATE SET
-          actual_reps=EXCLUDED.actual_reps,actual_duration_seconds=EXCLUDED.actual_duration_seconds,
-          feedback_codes=EXCLUDED.feedback_codes,error_counts=EXCLUDED.error_counts,
-          feedback_text=EXCLUDED.feedback_text,model_version=EXCLUDED.model_version,
-          reference_model_id=EXCLUDED.reference_model_id,tracking_available_pct=EXCLUDED.tracking_available_pct,
-          completed_at=EXCLUDED.completed_at
-        WHERE (stored.actual_reps,stored.actual_duration_seconds,stored.feedback_codes,stored.error_counts,
-          stored.feedback_text,stored.model_version,stored.reference_model_id,stored.tracking_available_pct,stored.completed_at)
-          IS DISTINCT FROM (EXCLUDED.actual_reps,EXCLUDED.actual_duration_seconds,EXCLUDED.feedback_codes,
-          EXCLUDED.error_counts,EXCLUDED.feedback_text,EXCLUDED.model_version,EXCLUDED.reference_model_id,
-          EXCLUDED.tracking_available_pct,EXCLUDED.completed_at)
-        """,
-        rows);
+        VALUES
+        """
+            + values
+            + """
+            ON CONFLICT (session_id,routine_set_id) DO UPDATE SET
+              actual_reps=EXCLUDED.actual_reps,actual_duration_seconds=EXCLUDED.actual_duration_seconds,
+              feedback_codes=EXCLUDED.feedback_codes,error_counts=EXCLUDED.error_counts,
+              feedback_text=EXCLUDED.feedback_text,model_version=EXCLUDED.model_version,
+              reference_model_id=EXCLUDED.reference_model_id,tracking_available_pct=EXCLUDED.tracking_available_pct,
+              completed_at=EXCLUDED.completed_at
+            WHERE (stored.actual_reps,stored.actual_duration_seconds,stored.feedback_codes,stored.error_counts,
+              stored.feedback_text,stored.model_version,stored.reference_model_id,stored.tracking_available_pct,stored.completed_at)
+              IS DISTINCT FROM (EXCLUDED.actual_reps,EXCLUDED.actual_duration_seconds,EXCLUDED.feedback_codes,
+              EXCLUDED.error_counts,EXCLUDED.feedback_text,EXCLUDED.model_version,EXCLUDED.reference_model_id,
+              EXCLUDED.tracking_available_pct,EXCLUDED.completed_at)
+            """,
+        parameters);
   }
 
   @Transactional(readOnly = true)
@@ -466,13 +484,13 @@ public class WorkoutSessionService {
           || set.feedbackCodes() == null
           || set.feedbackCodes().size() > 20
           || set.feedbackCodes().stream()
-              .anyMatch(code -> code == null || !code.matches("[A-Z_]{1,50}"))
+              .anyMatch(code -> code == null || !FEEDBACK_CODE.matcher(code).matches())
           || set.errorCounts() == null
           || set.errorCounts().size() > 20
           || set.errorCounts().entrySet().stream()
               .anyMatch(entry ->
                   entry.getKey() == null
-                      || !entry.getKey().matches("[A-Z_]{1,50}")
+                      || !FEEDBACK_CODE.matcher(entry.getKey()).matches()
                       || entry.getValue() == null
                       || entry.getValue() < 0)
           || (set.feedbackText() != null && set.feedbackText().length() > 1000)

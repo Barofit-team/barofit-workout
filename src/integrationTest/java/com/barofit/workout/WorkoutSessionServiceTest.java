@@ -603,4 +603,60 @@ class WorkoutSessionServiceTest {
                 "SELECT count(*) FROM workout.workout_session WHERE id=?", Integer.class, failed))
         .isZero();
   }
+
+  @Test
+  void maximumSnapshotUsesBoundParametersAndRejectsOversizeWithoutPartialWrites() {
+    UUID user = UUID.randomUUID(), routine = UUID.randomUUID(), session = UUID.randomUUID();
+    Instant start = Instant.parse("2026-12-10T01:00:00Z");
+    var sets =
+        java.util.stream.IntStream.range(0, 100)
+            .mapToObj(n ->
+                new SetResult(
+                    UUID.randomUUID(),
+                    n,
+                    null,
+                    List.of("GOOD_FORM"),
+                    Map.of("HIP_DROP", n),
+                    "quote ' and SQL -- stay data",
+                    null,
+                    null,
+                    null,
+                    start.plusSeconds(n + 1)))
+            .toList();
+    var snapshot =
+        json.readTree(
+            json.writeValueAsString(
+                Map.of(
+                    "id",
+                    routine.toString(),
+                    "type",
+                    "USER",
+                    "exercises",
+                    List.of(
+                        Map.of(
+                            "sets",
+                            sets.stream()
+                                .map(set -> Map.of("id", set.routineSetId().toString()))
+                                .toList())))));
+    when(routines.fetch(eq(routine), eq("USER"), eq("test-token"))).thenReturn(snapshot);
+    var saved =
+        service.sync(
+            user,
+            session,
+            new SyncRequest(routine, snapshot, SessionStatus.ACTIVE, 0L, start, null, 100, sets),
+            "test-token");
+    assertThat(saved.sets()).containsExactlyElementsOf(sets);
+    var tooMany = new java.util.ArrayList<>(sets);
+    tooMany.add(sets.getFirst());
+    assertThatThrownBy(() ->
+            service.sync(
+                user,
+                session,
+                new SyncRequest(
+                    routine, snapshot, SessionStatus.ACTIVE, 1L, start, null, 101, tooMany),
+                "test-token"))
+        .isInstanceOf(BusinessException.class);
+    assertThat(service.get(user, session).sets()).containsExactlyElementsOf(sets);
+    assertThat(service.get(user, session).revision()).isZero();
+  }
 }

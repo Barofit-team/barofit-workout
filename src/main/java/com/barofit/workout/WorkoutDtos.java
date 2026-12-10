@@ -58,6 +58,8 @@ public final class WorkoutDtos {
       Double trackingAvailablePct,
       Instant completedAt) {}
 
+  public record PlanContext(UUID id, JsonNode routineSnapshot) {}
+
   public record SessionResponse(
       UUID id,
       UUID routineId,

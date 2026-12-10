@@ -444,4 +444,298 @@ class WorkoutSessionServiceTest {
     assertThat(service.sync(user, sessionId, request, "test-token").status())
         .isEqualTo(SessionStatus.ACTIVE);
   }
+
+  @Test
+  void incrementalReplacementPreservesUnchangedRowsAndAppliesChangesAndRemovals() {
+    UUID user = UUID.randomUUID(), session = UUID.randomUUID(), routine = UUID.randomUUID();
+    Instant start = Instant.parse("2026-10-20T09:00:00Z");
+    List<SetResult> sets =
+        java.util.stream.IntStream.range(0, 9)
+            .mapToObj(i ->
+                new SetResult(
+                    UUID.randomUUID(),
+                    i % 2 == 0 ? 12 : null,
+                    i % 2 == 0 ? null : 30,
+                    List.of("GOOD_FORM"),
+                    Map.of("HIP_DROP", i),
+                    null,
+                    "test-model",
+                    null,
+                    98.0,
+                    start.plusSeconds(i + 1)))
+            .toList();
+    var snapshot =
+        json.readTree(
+            "{\"id\":\""
+                + routine
+                + "\",\"type\":\"USER\",\"exercises\":[{\"sets\":"
+                + json.writeValueAsString(
+                    sets.stream().map(x -> Map.of("id", x.routineSetId())).toList())
+                + "}]}");
+    when(routines.fetch(eq(routine), eq("USER"), eq("test-token"))).thenReturn(snapshot);
+    service.sync(
+        user,
+        session,
+        new SyncRequest(routine, snapshot, SessionStatus.ACTIVE, 0L, start, null, 0, List.of()),
+        "test-token");
+    var saved =
+        service.sync(
+            user,
+            session,
+            new SyncRequest(routine, snapshot, SessionStatus.ACTIVE, 1L, start, null, 30, sets),
+            "test-token");
+    assertThat(saved.sets()).containsExactlyInAnyOrderElementsOf(sets);
+    String rowBefore =
+        jdbc.queryForObject(
+            "SELECT ctid::text FROM workout.workout_set_result WHERE session_id=? AND routine_set_id=?",
+            String.class,
+            session,
+            sets.getFirst().routineSetId());
+    var smaller = sets.subList(0, 3);
+    assertThat(
+            service
+                .sync(
+                    user,
+                    session,
+                    new SyncRequest(
+                        routine, snapshot, SessionStatus.ACTIVE, 2L, start, null, 40, smaller),
+                    "test-token")
+                .sets())
+        .containsExactlyInAnyOrderElementsOf(smaller);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT count(*) FROM workout.workout_set_result WHERE session_id=?",
+                Integer.class,
+                session))
+        .isEqualTo(3);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT ctid::text FROM workout.workout_set_result WHERE session_id=? AND routine_set_id=?",
+                String.class,
+                session,
+                sets.getFirst().routineSetId()))
+        .isEqualTo(rowBefore);
+    var first = sets.getFirst();
+    var changed =
+        new SetResult(
+            first.routineSetId(),
+            99,
+            null,
+            List.of("CORRECTED"),
+            Map.of("HIP_DROP", 2),
+            "updated",
+            "new-model",
+            null,
+            null,
+            first.completedAt());
+    var edited = List.of(changed, smaller.get(1), smaller.get(2));
+    assertThat(
+            service
+                .sync(
+                    user,
+                    session,
+                    new SyncRequest(
+                        routine, snapshot, SessionStatus.ACTIVE, 3L, start, null, 45, edited),
+                    "test-token")
+                .sets())
+        .containsExactlyInAnyOrderElementsOf(edited);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT ctid::text FROM workout.workout_set_result WHERE session_id=? AND routine_set_id=?",
+                String.class,
+                session,
+                first.routineSetId()))
+        .isNotEqualTo(rowBefore);
+
+    assertThat(
+            service
+                .sync(
+                    user,
+                    session,
+                    new SyncRequest(
+                        routine, snapshot, SessionStatus.ACTIVE, 4L, start, null, 50, List.of()),
+                    "test-token")
+                .sets())
+        .isEmpty();
+  }
+
+  @Test
+  @Transactional(propagation = Propagation.NOT_SUPPORTED)
+  void initialRoutineLookupDoesNotHoldTheWorkoutTransaction() {
+    UUID user = UUID.randomUUID(), session = UUID.randomUUID(), routine = UUID.randomUUID();
+    var snapshot = json.readTree("{\"id\":\"" + routine + "\",\"type\":\"USER\",\"exercises\":[]}");
+    // A valid planned set is needed by the public sync contract.
+    snapshot =
+        json.readTree(
+            "{\"id\":\""
+                + routine
+                + "\",\"type\":\"USER\",\"exercises\":[{\"sets\":[{\"id\":\""
+                + UUID.randomUUID()
+                + "\"}]}]}");
+    var source = snapshot;
+    when(routines.fetch(eq(routine), eq("USER"), eq("test-token")))
+        .thenAnswer(invocation -> {
+          assertThat(
+                  org.springframework.transaction.support.TransactionSynchronizationManager
+                      .isActualTransactionActive())
+              .isFalse();
+          return source;
+        });
+    var request =
+        new SyncRequest(
+            routine,
+            snapshot,
+            SessionStatus.ACTIVE,
+            0L,
+            Instant.parse("2026-10-20T09:00:00Z"),
+            null,
+            0,
+            List.of());
+    assertThat(service.sync(user, session, request, "test-token").id()).isEqualTo(session);
+    assertThat(service.get(user, session).revision()).isZero();
+    UUID failed = UUID.randomUUID();
+    when(routines.fetch(eq(routine), eq("USER"), eq("test-token")))
+        .thenThrow(new BusinessException(WorkoutErrorCode.ROUTINE_UNAVAILABLE));
+    assertThatThrownBy(() -> service.sync(user, failed, request, "test-token"))
+        .isInstanceOf(BusinessException.class);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT count(*) FROM workout.workout_session WHERE id=?", Integer.class, failed))
+        .isZero();
+  }
+
+  @Test
+  void maximumSnapshotUsesBoundParametersAndRejectsOversizeWithoutPartialWrites() {
+    UUID user = UUID.randomUUID(), routine = UUID.randomUUID(), session = UUID.randomUUID();
+    Instant start = Instant.parse("2026-12-10T01:00:00Z");
+    var sets =
+        java.util.stream.IntStream.range(0, 100)
+            .mapToObj(n ->
+                new SetResult(
+                    UUID.randomUUID(),
+                    n,
+                    null,
+                    List.of("GOOD_FORM"),
+                    Map.of("HIP_DROP", n),
+                    "quote ' and SQL -- stay data",
+                    null,
+                    null,
+                    null,
+                    start.plusSeconds(n + 1)))
+            .toList();
+    var snapshot =
+        json.readTree(
+            json.writeValueAsString(
+                Map.of(
+                    "id",
+                    routine.toString(),
+                    "type",
+                    "USER",
+                    "exercises",
+                    List.of(
+                        Map.of(
+                            "sets",
+                            sets.stream()
+                                .map(set -> Map.of("id", set.routineSetId().toString()))
+                                .toList())))));
+    when(routines.fetch(eq(routine), eq("USER"), eq("test-token"))).thenReturn(snapshot);
+    var saved =
+        service.sync(
+            user,
+            session,
+            new SyncRequest(routine, snapshot, SessionStatus.ACTIVE, 0L, start, null, 100, sets),
+            "test-token");
+    assertThat(saved.sets()).containsExactlyElementsOf(sets);
+    var tooMany = new java.util.ArrayList<>(sets);
+    tooMany.add(sets.getFirst());
+    assertThatThrownBy(() ->
+            service.sync(
+                user,
+                session,
+                new SyncRequest(
+                    routine, snapshot, SessionStatus.ACTIVE, 1L, start, null, 101, tooMany),
+                "test-token"))
+        .isInstanceOf(BusinessException.class);
+    assertThat(service.get(user, session).sets()).containsExactlyElementsOf(sets);
+    assertThat(service.get(user, session).revision()).isZero();
+  }
+
+  @Test
+  void writeAcknowledgementMatchesPersistedFieldsAndPostgresUuidOrder() {
+    UUID user = UUID.randomUUID(), routine = UUID.randomUUID(), session = UUID.randomUUID();
+    Instant start = Instant.parse("2026-12-10T01:00:00Z");
+    List<UUID> ids =
+        List.of(
+            UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+            UUID.fromString("00000000-0000-0000-0000-000000000000"),
+            UUID.fromString("80000000-0000-0000-0000-000000000000"));
+    var sets =
+        ids.stream()
+            .map(id ->
+                new SetResult(
+                    id,
+                    12,
+                    null,
+                    List.of("GOOD_FORM"),
+                    Map.of("HIP_DROP", 2),
+                    "한글 ' text",
+                    "model",
+                    "reference",
+                    98.5,
+                    start.plusSeconds(1)))
+            .toList();
+    var snapshot =
+        json.readTree(
+            json.writeValueAsString(
+                Map.of(
+                    "id",
+                    routine.toString(),
+                    "type",
+                    "USER",
+                    "exercises",
+                    List.of(
+                        Map.of(
+                            "sets",
+                            ids.stream().map(id -> Map.of("id", id.toString())).toList())))));
+    when(routines.fetch(eq(routine), eq("USER"), eq("test-token"))).thenReturn(snapshot);
+    var request =
+        new SyncRequest(routine, snapshot, SessionStatus.ACTIVE, 0L, start, null, 30, sets, 15);
+    var ack = service.sync(user, session, request, "test-token");
+    assertThat(ack).isEqualTo(service.get(user, session));
+    assertThat(ack.sets())
+        .extracting(SetResult::routineSetId)
+        .containsExactly(ids.get(1), ids.get(2), ids.get(0));
+    var updated =
+        new SyncRequest(routine, snapshot, SessionStatus.PAUSED, 1L, start, null, 40, sets, 20);
+    assertThat(service.sync(user, session, updated, "test-token"))
+        .isEqualTo(service.get(user, session));
+  }
+
+  @Test
+  void nanosecondSetTimestampsKeepDatabaseReadBackSemantics() {
+    UUID user = UUID.randomUUID(),
+        routine = UUID.randomUUID(),
+        session = UUID.randomUUID(),
+        id = UUID.randomUUID();
+    Instant start = Instant.parse("2026-12-10T01:00:00Z");
+    var snapshot =
+        json.readTree(
+            json.writeValueAsString(
+                Map.of(
+                    "id",
+                    routine.toString(),
+                    "type",
+                    "USER",
+                    "exercises",
+                    List.of(Map.of("sets", List.of(Map.of("id", id.toString())))))));
+    when(routines.fetch(eq(routine), eq("USER"), eq("test-token"))).thenReturn(snapshot);
+    Instant precise = Instant.parse("2026-12-10T01:00:01.123456789Z");
+    var set = new SetResult(id, 1, null, List.of(), Map.of(), null, null, null, null, precise);
+    var request =
+        new SyncRequest(routine, snapshot, SessionStatus.ACTIVE, 0L, start, null, 1, List.of(set));
+    var ack = service.sync(user, session, request, "test-token");
+    assertThat(ack).isEqualTo(service.get(user, session));
+    assertThat(ack.sets().getFirst().completedAt()).isNotEqualTo(precise);
+    assertThat(ack.sets().getFirst().completedAt().getNano() % 1000).isZero();
+  }
 }

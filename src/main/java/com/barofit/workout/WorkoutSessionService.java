@@ -214,25 +214,33 @@ public class WorkoutSessionService {
 
   private void replaceSets(UUID sessionId, List<SetResult> sets) {
     jdbc.update("DELETE FROM workout.workout_set_result WHERE session_id=?", sessionId);
-    for (SetResult set : sets) {
-      jdbc.update(
-          """
-          INSERT INTO workout.workout_set_result(session_id,routine_set_id,actual_reps,actual_duration_seconds,
-              feedback_codes,error_counts,feedback_text,model_version,reference_model_id,tracking_available_pct,completed_at)
-          VALUES (?,?,?,?,?::jsonb,?::jsonb,?,?,?,?,?)
-          """,
-          sessionId,
-          set.routineSetId(),
-          set.actualReps(),
-          set.actualDurationSeconds(),
-          stringify(set.feedbackCodes()),
-          stringify(set.errorCounts()),
-          set.feedbackText(),
-          set.modelVersion(),
-          set.referenceModelId(),
-          set.trackingAvailablePct(),
-          timestamp(set.completedAt()));
-    }
+    if (sets.isEmpty()) return;
+    // Keep the same atomic replace semantics while submitting one JDBC batch instead of N round
+    // trips.
+    List<Object[]> rows =
+        sets.stream()
+            .map(set ->
+                new Object[] {
+                  sessionId,
+                  set.routineSetId(),
+                  set.actualReps(),
+                  set.actualDurationSeconds(),
+                  stringify(set.feedbackCodes()),
+                  stringify(set.errorCounts()),
+                  set.feedbackText(),
+                  set.modelVersion(),
+                  set.referenceModelId(),
+                  set.trackingAvailablePct(),
+                  timestamp(set.completedAt())
+                })
+            .toList();
+    jdbc.batchUpdate(
+        """
+        INSERT INTO workout.workout_set_result(session_id,routine_set_id,actual_reps,actual_duration_seconds,
+            feedback_codes,error_counts,feedback_text,model_version,reference_model_id,tracking_available_pct,completed_at)
+        VALUES (?,?,?,?,?::jsonb,?::jsonb,?,?,?,?,?)
+        """,
+        rows);
   }
 
   @Transactional(readOnly = true)

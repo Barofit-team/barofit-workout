@@ -444,4 +444,73 @@ class WorkoutSessionServiceTest {
     assertThat(service.sync(user, sessionId, request, "test-token").status())
         .isEqualTo(SessionStatus.ACTIVE);
   }
+
+  @Test
+  void batchReplacementPreservesAllFieldsAndRemovesOldRows() {
+    UUID user = UUID.randomUUID(), session = UUID.randomUUID(), routine = UUID.randomUUID();
+    Instant start = Instant.parse("2026-10-20T09:00:00Z");
+    List<SetResult> sets =
+        java.util.stream.IntStream.range(0, 9)
+            .mapToObj(i ->
+                new SetResult(
+                    UUID.randomUUID(),
+                    i % 2 == 0 ? 12 : null,
+                    i % 2 == 0 ? null : 30,
+                    List.of("GOOD_FORM"),
+                    Map.of("HIP_DROP", i),
+                    null,
+                    "test-model",
+                    null,
+                    98.0,
+                    start.plusSeconds(i + 1)))
+            .toList();
+    var snapshot =
+        json.readTree(
+            "{\"id\":\""
+                + routine
+                + "\",\"type\":\"USER\",\"exercises\":[{\"sets\":"
+                + json.writeValueAsString(
+                    sets.stream().map(x -> Map.of("id", x.routineSetId())).toList())
+                + "}]}");
+    when(routines.fetch(eq(routine), eq("USER"), eq("test-token"))).thenReturn(snapshot);
+    service.sync(
+        user,
+        session,
+        new SyncRequest(routine, snapshot, SessionStatus.ACTIVE, 0L, start, null, 0, List.of()),
+        "test-token");
+    var saved =
+        service.sync(
+            user,
+            session,
+            new SyncRequest(routine, snapshot, SessionStatus.ACTIVE, 1L, start, null, 30, sets),
+            "test-token");
+    assertThat(saved.sets()).containsExactlyInAnyOrderElementsOf(sets);
+    var smaller = sets.subList(0, 3);
+    assertThat(
+            service
+                .sync(
+                    user,
+                    session,
+                    new SyncRequest(
+                        routine, snapshot, SessionStatus.ACTIVE, 2L, start, null, 40, smaller),
+                    "test-token")
+                .sets())
+        .containsExactlyInAnyOrderElementsOf(smaller);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT count(*) FROM workout.workout_set_result WHERE session_id=?",
+                Integer.class,
+                session))
+        .isEqualTo(3);
+    assertThat(
+            service
+                .sync(
+                    user,
+                    session,
+                    new SyncRequest(
+                        routine, snapshot, SessionStatus.ACTIVE, 3L, start, null, 50, List.of()),
+                    "test-token")
+                .sets())
+        .isEmpty();
+  }
 }

@@ -138,4 +138,55 @@ class DailyWorkoutPolicyIntegrationTest {
           .isEqualTo(1);
     }
   }
+
+  @Test
+  void dailyCompletionUsesSeoulMidnightHalfOpenBounds() {
+    var user = UUID.randomUUID();
+    var session = UUID.randomUUID();
+    service.sync(
+        user, session, request(SessionStatus.COMPLETED, 0, start.minusSeconds(120)), "test-token");
+    assertThat(service.dailyState(user).completed()).isFalse();
+    jdbc.update(
+        "UPDATE workout.workout_session SET ended_at=? WHERE id=?",
+        java.sql.Timestamp.from(start),
+        session);
+    assertThat(service.dailyState(user).completed()).isTrue();
+    jdbc.update(
+        "UPDATE workout.workout_session SET ended_at=? WHERE id=?",
+        java.sql.Timestamp.from(start.plusSeconds(86400)),
+        session);
+    assertThat(service.dailyState(user).completed()).isFalse();
+  }
+
+  @Test
+  void abandonedHistoryDoesNotBlockIndexedPolicyOrHideAnActiveSession() {
+    var user = UUID.randomUUID();
+    var old = UUID.randomUUID();
+    service.sync(
+        user, old, request(SessionStatus.ABANDONED, 0, start.minusSeconds(86400)), "test-token");
+    jdbc.update(
+        """
+        INSERT INTO workout.workout_session
+        (id,user_id,routine_id,routine_snapshot,status,revision,payload_hash,started_at,ended_at)
+        SELECT gen_random_uuid(),user_id,routine_id,routine_snapshot,status,revision,payload_hash,
+               started_at - n * interval '1 second',ended_at - n * interval '1 second'
+        FROM workout.workout_session CROSS JOIN generate_series(1,2000) n WHERE id=?
+        """,
+        old);
+    var active = UUID.randomUUID();
+    service.sync(user, active, request(SessionStatus.ACTIVE, 0, start), "test-token");
+    assertThat(service.dailyState(user).activeSessionId()).isEqualTo(active);
+    assertThat(service.dailyState(user).completed()).isFalse();
+    assertThatThrownBy(() ->
+            service.sync(
+                user, UUID.randomUUID(), request(SessionStatus.ACTIVE, 0, start), "test-token"))
+        .isInstanceOf(BusinessException.class)
+        .hasMessageContaining("먼저 종료");
+    assertThat(service.dailyState(UUID.randomUUID()).activeSessionId()).isNull();
+    assertThat(
+            jdbc.queryForList(
+                "SELECT indexname FROM pg_indexes WHERE schemaname='workout'", String.class))
+        .contains(
+            "ix_workout_session_active_user_started", "ix_workout_session_completed_user_ended");
+  }
 }

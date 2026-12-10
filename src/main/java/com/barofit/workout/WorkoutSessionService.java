@@ -179,26 +179,26 @@ public class WorkoutSessionService {
   @Transactional(readOnly = true)
   public DailyState dailyState(UUID userId) {
     LocalDate date = LocalDate.now(ZoneId.of("Asia/Seoul"));
-    var rows =
-        jdbc.query(
-            """
-            SELECT id,status FROM workout.workout_session
-            WHERE user_id=? AND (
-              (status='COMPLETED' AND (ended_at AT TIME ZONE 'Asia/Seoul')::date=?)
-              OR status IN ('ACTIVE','PAUSED'))
-            ORDER BY started_at DESC
-            """,
-            (rs, n) -> new Object[] {rs.getObject("id"), rs.getString("status")},
-            userId,
-            date);
-    boolean completed = rows.stream().anyMatch(row -> "COMPLETED".equals(row[1]));
-    UUID active =
-        rows.stream()
-            .filter(row -> !"COMPLETED".equals(row[1]))
-            .map(row -> (UUID) row[0])
-            .findFirst()
-            .orElse(null);
-    return new DailyState(date, completed, active);
+    Instant start = date.atStartOfDay(ZoneId.of("Asia/Seoul")).toInstant();
+    Instant end = date.plusDays(1).atStartOfDay(ZoneId.of("Asia/Seoul")).toInstant();
+    return jdbc.queryForObject(
+        """
+        SELECT EXISTS (
+          SELECT 1 FROM workout.workout_session
+          WHERE user_id=? AND status='COMPLETED' AND ended_at>=? AND ended_at<?
+        ) AS completed, (
+          SELECT id FROM workout.workout_session
+          WHERE user_id=? AND status IN ('ACTIVE','PAUSED')
+          ORDER BY started_at DESC LIMIT 1
+        ) AS active_session_id
+        """,
+        (rs, row) ->
+            new DailyState(
+                date, rs.getBoolean("completed"), (UUID) rs.getObject("active_session_id")),
+        userId,
+        timestamp(start),
+        timestamp(end),
+        userId);
   }
 
   private void enforceDailyPolicy(UUID userId, UUID sessionId, SyncRequest request) {
@@ -208,30 +208,30 @@ public class WorkoutSessionService {
         (request.status() == SessionStatus.COMPLETED ? request.endedAt() : request.startedAt())
             .atZone(ZoneId.of("Asia/Seoul"))
             .toLocalDate();
-    Integer completed =
+    Instant start = date.atStartOfDay(ZoneId.of("Asia/Seoul")).toInstant();
+    Instant end = date.plusDays(1).atStartOfDay(ZoneId.of("Asia/Seoul")).toInstant();
+    boolean[] conflicts =
         jdbc.queryForObject(
             """
-            SELECT count(*) FROM workout.workout_session
-            WHERE user_id=? AND id<>? AND status='COMPLETED'
-              AND (ended_at AT TIME ZONE 'Asia/Seoul')::date=?
+            SELECT EXISTS (
+              SELECT 1 FROM workout.workout_session
+              WHERE user_id=? AND id<>? AND status='COMPLETED' AND ended_at>=? AND ended_at<?
+            ) AS completed, EXISTS (
+              SELECT 1 FROM workout.workout_session
+              WHERE user_id=? AND id<>? AND status IN ('ACTIVE','PAUSED')
+            ) AS active
             """,
-            Integer.class,
+            (rs, row) -> new boolean[] {rs.getBoolean("completed"), rs.getBoolean("active")},
             userId,
             sessionId,
-            date);
-    if (completed != null && completed > 0)
-      throw new BusinessException(
-          WorkoutErrorCode.DAILY_WORKOUT_COMPLETED, "오늘의 루틴을 이미 완료했어요. 다음 운동은 내일 시작할 수 있어요.");
-    Integer active =
-        jdbc.queryForObject(
-            """
-            SELECT count(*) FROM workout.workout_session
-            WHERE user_id=? AND id<>? AND status IN ('ACTIVE','PAUSED')
-            """,
-            Integer.class,
+            timestamp(start),
+            timestamp(end),
             userId,
             sessionId);
-    if (active != null && active > 0)
+    if (conflicts[0])
+      throw new BusinessException(
+          WorkoutErrorCode.DAILY_WORKOUT_COMPLETED, "오늘의 루틴을 이미 완료했어요. 다음 운동은 내일 시작할 수 있어요.");
+    if (conflicts[1])
       throw new BusinessException(
           WorkoutErrorCode.WORKOUT_ALREADY_IN_PROGRESS, "진행 중인 운동을 먼저 종료한 뒤 다른 루틴을 시작해 주세요.");
   }

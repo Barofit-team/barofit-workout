@@ -659,4 +659,83 @@ class WorkoutSessionServiceTest {
     assertThat(service.get(user, session).sets()).containsExactlyElementsOf(sets);
     assertThat(service.get(user, session).revision()).isZero();
   }
+
+  @Test
+  void writeAcknowledgementMatchesPersistedFieldsAndPostgresUuidOrder() {
+    UUID user = UUID.randomUUID(), routine = UUID.randomUUID(), session = UUID.randomUUID();
+    Instant start = Instant.parse("2026-12-10T01:00:00Z");
+    List<UUID> ids =
+        List.of(
+            UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+            UUID.fromString("00000000-0000-0000-0000-000000000000"),
+            UUID.fromString("80000000-0000-0000-0000-000000000000"));
+    var sets =
+        ids.stream()
+            .map(id ->
+                new SetResult(
+                    id,
+                    12,
+                    null,
+                    List.of("GOOD_FORM"),
+                    Map.of("HIP_DROP", 2),
+                    "한글 ' text",
+                    "model",
+                    "reference",
+                    98.5,
+                    start.plusSeconds(1)))
+            .toList();
+    var snapshot =
+        json.readTree(
+            json.writeValueAsString(
+                Map.of(
+                    "id",
+                    routine.toString(),
+                    "type",
+                    "USER",
+                    "exercises",
+                    List.of(
+                        Map.of(
+                            "sets",
+                            ids.stream().map(id -> Map.of("id", id.toString())).toList())))));
+    when(routines.fetch(eq(routine), eq("USER"), eq("test-token"))).thenReturn(snapshot);
+    var request =
+        new SyncRequest(routine, snapshot, SessionStatus.ACTIVE, 0L, start, null, 30, sets, 15);
+    var ack = service.sync(user, session, request, "test-token");
+    assertThat(ack).isEqualTo(service.get(user, session));
+    assertThat(ack.sets())
+        .extracting(SetResult::routineSetId)
+        .containsExactly(ids.get(1), ids.get(2), ids.get(0));
+    var updated =
+        new SyncRequest(routine, snapshot, SessionStatus.PAUSED, 1L, start, null, 40, sets, 20);
+    assertThat(service.sync(user, session, updated, "test-token"))
+        .isEqualTo(service.get(user, session));
+  }
+
+  @Test
+  void nanosecondSetTimestampsKeepDatabaseReadBackSemantics() {
+    UUID user = UUID.randomUUID(),
+        routine = UUID.randomUUID(),
+        session = UUID.randomUUID(),
+        id = UUID.randomUUID();
+    Instant start = Instant.parse("2026-12-10T01:00:00Z");
+    var snapshot =
+        json.readTree(
+            json.writeValueAsString(
+                Map.of(
+                    "id",
+                    routine.toString(),
+                    "type",
+                    "USER",
+                    "exercises",
+                    List.of(Map.of("sets", List.of(Map.of("id", id.toString())))))));
+    when(routines.fetch(eq(routine), eq("USER"), eq("test-token"))).thenReturn(snapshot);
+    Instant precise = Instant.parse("2026-12-10T01:00:01.123456789Z");
+    var set = new SetResult(id, 1, null, List.of(), Map.of(), null, null, null, null, precise);
+    var request =
+        new SyncRequest(routine, snapshot, SessionStatus.ACTIVE, 0L, start, null, 1, List.of(set));
+    var ack = service.sync(user, session, request, "test-token");
+    assertThat(ack).isEqualTo(service.get(user, session));
+    assertThat(ack.sets().getFirst().completedAt()).isNotEqualTo(precise);
+    assertThat(ack.sets().getFirst().completedAt().getNano() % 1000).isZero();
+  }
 }

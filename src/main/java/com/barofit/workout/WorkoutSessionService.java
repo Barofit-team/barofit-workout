@@ -145,7 +145,7 @@ public class WorkoutSessionService {
       replaceSets(sessionId, request.sets());
       enqueueCompletionIfQualified(sessionId, request);
       recordEngagement(userId, request);
-      return get(userId, sessionId);
+      return savedResponse(userId, sessionId, request);
     }
     if (stored.revision() == request.revision()) {
       if (!stored.hash().equals(hash)) throw conflict("동일 revision에 다른 내용이 전송되었습니다.");
@@ -171,7 +171,34 @@ public class WorkoutSessionService {
     replaceSets(sessionId, request.sets());
     enqueueCompletionIfQualified(sessionId, request);
     recordEngagement(userId, request);
-    return get(userId, sessionId);
+    return savedResponse(userId, sessionId, request);
+  }
+
+  private SessionResponse savedResponse(UUID userId, UUID sessionId, SyncRequest request) {
+    // JDBC writes already validated and persisted every response field. Avoid two read-back
+    // queries inside the write transaction for normal millisecond/microsecond HTTP payloads.
+    // PostgreSQL rounds finer timestamps, so retain DB read-back for that precision case.
+    if (request.startedAt().getNano() % 1000 != 0
+        || (request.endedAt() != null && request.endedAt().getNano() % 1000 != 0)
+        || request.sets().stream().anyMatch(set -> set.completedAt().getNano() % 1000 != 0))
+      return get(userId, sessionId);
+    List<SetResult> ordered =
+        request.sets().stream()
+            .sorted(
+                java.util.Comparator.comparing(SetResult::completedAt)
+                    .thenComparing(set -> set.routineSetId().toString()))
+            .toList();
+    return new SessionResponse(
+        sessionId,
+        request.routineId(),
+        request.routineSnapshot(),
+        request.status(),
+        request.revision(),
+        request.startedAt(),
+        request.endedAt(),
+        request.activeDurationSeconds(),
+        ordered,
+        request.restDurationSeconds());
   }
 
   private void recordEngagement(UUID userId, SyncRequest request) {

@@ -344,6 +344,19 @@ public class WorkoutSessionService {
         parameters);
   }
 
+  public PlanContext planContext(UUID userId, UUID sessionId) {
+    // One atomic owner-filtered lookup. No multi-statement transaction or mutable set results.
+    List<String> snapshots =
+        jdbc.query(
+            "SELECT routine_snapshot FROM workout.workout_session WHERE id=? AND user_id=?",
+            (rs, row) -> rs.getString(1),
+            sessionId,
+            userId);
+    if (snapshots.isEmpty()) throw notFound();
+    // Parse only after JdbcTemplate has released its connection.
+    return new PlanContext(sessionId, parse(snapshots.getFirst()));
+  }
+
   @Transactional(readOnly = true)
   public SessionResponse get(UUID userId, UUID sessionId) {
     List<SessionResponse> sessions =

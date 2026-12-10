@@ -558,4 +558,49 @@ class WorkoutSessionServiceTest {
                 .sets())
         .isEmpty();
   }
+
+  @Test
+  @Transactional(propagation = Propagation.NOT_SUPPORTED)
+  void initialRoutineLookupDoesNotHoldTheWorkoutTransaction() {
+    UUID user = UUID.randomUUID(), session = UUID.randomUUID(), routine = UUID.randomUUID();
+    var snapshot = json.readTree("{\"id\":\"" + routine + "\",\"type\":\"USER\",\"exercises\":[]}");
+    // A valid planned set is needed by the public sync contract.
+    snapshot =
+        json.readTree(
+            "{\"id\":\""
+                + routine
+                + "\",\"type\":\"USER\",\"exercises\":[{\"sets\":[{\"id\":\""
+                + UUID.randomUUID()
+                + "\"}]}]}");
+    var source = snapshot;
+    when(routines.fetch(eq(routine), eq("USER"), eq("test-token")))
+        .thenAnswer(invocation -> {
+          assertThat(
+                  org.springframework.transaction.support.TransactionSynchronizationManager
+                      .isActualTransactionActive())
+              .isFalse();
+          return source;
+        });
+    var request =
+        new SyncRequest(
+            routine,
+            snapshot,
+            SessionStatus.ACTIVE,
+            0L,
+            Instant.parse("2026-10-20T09:00:00Z"),
+            null,
+            0,
+            List.of());
+    assertThat(service.sync(user, session, request, "test-token").id()).isEqualTo(session);
+    assertThat(service.get(user, session).revision()).isZero();
+    UUID failed = UUID.randomUUID();
+    when(routines.fetch(eq(routine), eq("USER"), eq("test-token")))
+        .thenThrow(new BusinessException(WorkoutErrorCode.ROUTINE_UNAVAILABLE));
+    assertThatThrownBy(() -> service.sync(user, failed, request, "test-token"))
+        .isInstanceOf(BusinessException.class);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT count(*) FROM workout.workout_session WHERE id=?", Integer.class, failed))
+        .isZero();
+  }
 }

@@ -32,17 +32,49 @@ public class WorkoutSessionService {
   private final JdbcTemplate jdbc;
   private final ObjectMapper json;
   private final RoutineSnapshotClient routines;
+  private final org.springframework.transaction.support.TransactionTemplate transactions;
 
   public WorkoutSessionService(
-      JdbcTemplate jdbc, ObjectMapper json, RoutineSnapshotClient routines) {
+      JdbcTemplate jdbc,
+      ObjectMapper json,
+      RoutineSnapshotClient routines,
+      org.springframework.transaction.PlatformTransactionManager transactionManager) {
     this.jdbc = jdbc;
     this.json = json;
     this.routines = routines;
+    this.transactions =
+        new org.springframework.transaction.support.TransactionTemplate(transactionManager);
   }
 
-  @Transactional
   public SessionResponse sync(
       UUID userId, UUID sessionId, SyncRequest request, String accessToken) {
+    // Preserve a caller-owned transaction; HTTP controllers use the short transaction path below.
+    if (org.springframework.transaction.support.TransactionSynchronizationManager
+        .isActualTransactionActive())
+      return syncInTransaction(userId, sessionId, request, accessToken, null);
+    validate(request);
+    boolean existing =
+        Boolean.TRUE.equals(
+            jdbc.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM workout.workout_session WHERE id=?)",
+                Boolean.class,
+                sessionId));
+    // The remote lookup can take seconds. Do not occupy the small JDBC pool while waiting for it.
+    JsonNode verifiedSource =
+        existing
+            ? null
+            : routines.fetch(
+                request.routineId(), request.routineSnapshot().path("type").asText(), accessToken);
+    return transactions.execute(
+        status -> syncInTransaction(userId, sessionId, request, accessToken, verifiedSource));
+  }
+
+  private SessionResponse syncInTransaction(
+      UUID userId,
+      UUID sessionId,
+      SyncRequest request,
+      String accessToken,
+      JsonNode verifiedSource) {
     validate(request);
     // Serialize all sessions of one user, including concurrent requests on different nodes.
     jdbc.queryForObject(
@@ -94,8 +126,12 @@ public class WorkoutSessionService {
     if (inserted == 1) {
       enforceDailyPolicy(userId, sessionId, request);
       JsonNode source =
-          routines.fetch(
-              request.routineId(), request.routineSnapshot().path("type").asText(), accessToken);
+          verifiedSource != null
+              ? verifiedSource
+              : routines.fetch(
+                  request.routineId(),
+                  request.routineSnapshot().path("type").asText(),
+                  accessToken);
       if (!sameJsonValue(source, request.routineSnapshot(), true))
         throw conflict("루틴 원본이 변경되었습니다. 최신 루틴을 다시 조회해 주세요.");
       replaceSets(sessionId, request.sets());

@@ -89,25 +89,6 @@ public class WorkoutSessionService {
         "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", Object.class, userId.toString());
     String snapshot = prepared.snapshot();
     String hash = prepared.hash();
-    int inserted =
-        jdbc.update(
-            """
-            INSERT INTO workout.workout_session(id,user_id,routine_id,routine_snapshot,status,revision,payload_hash,
-                started_at,ended_at,active_duration_seconds,rest_duration_seconds)
-            VALUES (?,?,?,?::jsonb,?,?,?,?,?,?,?) ON CONFLICT (id) DO NOTHING
-            """,
-            sessionId,
-            userId,
-            request.routineId(),
-            snapshot,
-            request.status().name(),
-            request.revision(),
-            hash,
-            timestamp(request.startedAt()),
-            timestamp(request.endedAt()),
-            request.activeDurationSeconds(),
-            request.restDurationSeconds());
-
     List<Stored> rows =
         jdbc.query(
             """
@@ -124,6 +105,42 @@ public class WorkoutSessionService {
                     SessionStatus.valueOf(rs.getString("status")),
                     rs.getTimestamp("started_at").toInstant()),
             sessionId);
+    int inserted = 0;
+    if (rows.isEmpty()) {
+      inserted =
+          jdbc.update(
+              """
+              INSERT INTO workout.workout_session(id,user_id,routine_id,routine_snapshot,status,revision,payload_hash,
+                  started_at,ended_at,active_duration_seconds,rest_duration_seconds)
+              VALUES (?,?,?,?::jsonb,?,?,?,?,?,?,?) ON CONFLICT (id) DO NOTHING
+              """,
+              sessionId,
+              userId,
+              request.routineId(),
+              snapshot,
+              request.status().name(),
+              request.revision(),
+              hash,
+              timestamp(request.startedAt()),
+              timestamp(request.endedAt()),
+              request.activeDurationSeconds(),
+              request.restDurationSeconds());
+
+      // Re-read persisted values for timestamp precision and concurrent UUID collisions.
+      rows =
+          jdbc.query(
+              "SELECT user_id,routine_id,routine_snapshot,revision,payload_hash,status,started_at FROM workout.workout_session WHERE id=? FOR UPDATE",
+              (rs, n) ->
+                  new Stored(
+                      (UUID) rs.getObject("user_id"),
+                      (UUID) rs.getObject("routine_id"),
+                      parse(rs.getString("routine_snapshot")),
+                      rs.getLong("revision"),
+                      rs.getString("payload_hash"),
+                      SessionStatus.valueOf(rs.getString("status")),
+                      rs.getTimestamp("started_at").toInstant()),
+              sessionId);
+    }
     Stored stored = rows.getFirst();
     if (!stored.userId().equals(userId)) throw notFound();
     if (!stored.routineId().equals(request.routineId())

@@ -50,6 +50,8 @@ class WorkoutSessionControllerHttpTest {
                 .content("{}"))
         .andExpect(status().isUnauthorized());
     mvc.perform(get("/api/v1/workout-sessions/" + sessionId)).andExpect(status().isUnauthorized());
+    mvc.perform(get("/api/v1/workout-sessions/" + sessionId + "/plan-context"))
+        .andExpect(status().isUnauthorized());
   }
 
   @Test
@@ -84,6 +86,22 @@ class WorkoutSessionControllerHttpTest {
     mvc.perform(get("/api/v1/workout-sessions/" + sessionId).header("Authorization", token))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.routineId").value(routineId.toString()));
+    mvc.perform(
+            get("/api/v1/workout-sessions/" + sessionId + "/plan-context")
+                .header("Authorization", token))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.id").value(sessionId.toString()))
+        .andExpect(jsonPath("$.routineSnapshot.id").value(routineId.toString()))
+        .andExpect(jsonPath("$.sets").doesNotExist())
+        .andExpect(jsonPath("$.status").doesNotExist());
+    mvc.perform(
+            get("/api/v1/workout-sessions/" + sessionId + "/plan-context")
+                .header("Authorization", bearer(UUID.randomUUID())))
+        .andExpect(status().isNotFound());
+    mvc.perform(
+            get("/api/v1/workout-sessions/" + UUID.randomUUID() + "/plan-context")
+                .header("Authorization", token))
+        .andExpect(status().isNotFound());
   }
 
   @Test

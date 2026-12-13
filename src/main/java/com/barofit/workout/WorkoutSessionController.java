@@ -86,6 +86,14 @@ public class WorkoutSessionController {
     return service.sync(user(principal), sessionId, request, jwt.getTokenValue());
   }
 
+  @GetMapping("/{sessionId}/plan-context")
+  @Operation(
+      summary = "세션 소유권·불변 운동 계획 확인",
+      description = "본인 세션의 시작 시점 계획만 조회합니다. 가변 상태·결과는 포함하지 않습니다.")
+  public PlanContext planContext(@PathVariable UUID sessionId, Principal principal) {
+    return service.planContext(user(principal), sessionId);
+  }
+
   @GetMapping("/{sessionId}")
   @Operation(summary = "운동 세션 상세·이어하기")
   public SessionResponse get(@PathVariable UUID sessionId, Principal principal) {

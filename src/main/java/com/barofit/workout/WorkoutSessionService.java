@@ -26,29 +26,69 @@ import tools.jackson.databind.ObjectMapper;
 
 @Service
 public class WorkoutSessionService {
+  private static final java.util.regex.Pattern FEEDBACK_CODE =
+      java.util.regex.Pattern.compile("[A-Z_]{1,50}");
+
+  private record PreparedSync(String snapshot, String hash) {}
+
   @org.springframework.beans.factory.annotation.Autowired
   private WeeklyEngagementService engagement;
 
   private final JdbcTemplate jdbc;
   private final ObjectMapper json;
   private final RoutineSnapshotClient routines;
+  private final org.springframework.transaction.support.TransactionTemplate transactions;
 
   public WorkoutSessionService(
-      JdbcTemplate jdbc, ObjectMapper json, RoutineSnapshotClient routines) {
+      JdbcTemplate jdbc,
+      ObjectMapper json,
+      RoutineSnapshotClient routines,
+      org.springframework.transaction.PlatformTransactionManager transactionManager) {
     this.jdbc = jdbc;
     this.json = json;
     this.routines = routines;
+    this.transactions =
+        new org.springframework.transaction.support.TransactionTemplate(transactionManager);
   }
 
-  @Transactional
   public SessionResponse sync(
       UUID userId, UUID sessionId, SyncRequest request, String accessToken) {
     validate(request);
+    // JSON encoding and hashing do not need a JDBC connection.
+    PreparedSync prepared =
+        new PreparedSync(stringify(request.routineSnapshot()), sha256(stringify(request)));
+    // Preserve a caller-owned transaction; HTTP controllers use the short transaction path below.
+    if (org.springframework.transaction.support.TransactionSynchronizationManager
+        .isActualTransactionActive())
+      return syncInTransaction(userId, sessionId, request, accessToken, null, prepared);
+    boolean existing =
+        Boolean.TRUE.equals(
+            jdbc.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM workout.workout_session WHERE id=?)",
+                Boolean.class,
+                sessionId));
+    // The remote lookup can take seconds. Do not occupy the small JDBC pool while waiting for it.
+    JsonNode verifiedSource =
+        existing
+            ? null
+            : routines.fetch(
+                request.routineId(), request.routineSnapshot().path("type").asText(), accessToken);
+    return transactions.execute(status ->
+        syncInTransaction(userId, sessionId, request, accessToken, verifiedSource, prepared));
+  }
+
+  private SessionResponse syncInTransaction(
+      UUID userId,
+      UUID sessionId,
+      SyncRequest request,
+      String accessToken,
+      JsonNode verifiedSource,
+      PreparedSync prepared) {
     // Serialize all sessions of one user, including concurrent requests on different nodes.
     jdbc.queryForObject(
         "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", Object.class, userId.toString());
-    String snapshot = stringify(request.routineSnapshot());
-    String hash = sha256(stringify(request));
+    String snapshot = prepared.snapshot();
+    String hash = prepared.hash();
     int inserted =
         jdbc.update(
             """
@@ -94,14 +134,18 @@ public class WorkoutSessionService {
     if (inserted == 1) {
       enforceDailyPolicy(userId, sessionId, request);
       JsonNode source =
-          routines.fetch(
-              request.routineId(), request.routineSnapshot().path("type").asText(), accessToken);
+          verifiedSource != null
+              ? verifiedSource
+              : routines.fetch(
+                  request.routineId(),
+                  request.routineSnapshot().path("type").asText(),
+                  accessToken);
       if (!sameJsonValue(source, request.routineSnapshot(), true))
         throw conflict("루틴 원본이 변경되었습니다. 최신 루틴을 다시 조회해 주세요.");
       replaceSets(sessionId, request.sets());
       enqueueCompletionIfQualified(sessionId, request);
       recordEngagement(userId, request);
-      return get(userId, sessionId);
+      return savedResponse(userId, sessionId, request);
     }
     if (stored.revision() == request.revision()) {
       if (!stored.hash().equals(hash)) throw conflict("동일 revision에 다른 내용이 전송되었습니다.");
@@ -127,7 +171,34 @@ public class WorkoutSessionService {
     replaceSets(sessionId, request.sets());
     enqueueCompletionIfQualified(sessionId, request);
     recordEngagement(userId, request);
-    return get(userId, sessionId);
+    return savedResponse(userId, sessionId, request);
+  }
+
+  private SessionResponse savedResponse(UUID userId, UUID sessionId, SyncRequest request) {
+    // JDBC writes already validated and persisted every response field. Avoid two read-back
+    // queries inside the write transaction for normal millisecond/microsecond HTTP payloads.
+    // PostgreSQL rounds finer timestamps, so retain DB read-back for that precision case.
+    if (request.startedAt().getNano() % 1000 != 0
+        || (request.endedAt() != null && request.endedAt().getNano() % 1000 != 0)
+        || request.sets().stream().anyMatch(set -> set.completedAt().getNano() % 1000 != 0))
+      return get(userId, sessionId);
+    List<SetResult> ordered =
+        request.sets().stream()
+            .sorted(
+                java.util.Comparator.comparing(SetResult::completedAt)
+                    .thenComparing(set -> set.routineSetId().toString()))
+            .toList();
+    return new SessionResponse(
+        sessionId,
+        request.routineId(),
+        request.routineSnapshot(),
+        request.status(),
+        request.revision(),
+        request.startedAt(),
+        request.endedAt(),
+        request.activeDurationSeconds(),
+        ordered,
+        request.restDurationSeconds());
   }
 
   private void recordEngagement(UUID userId, SyncRequest request) {
@@ -143,26 +214,26 @@ public class WorkoutSessionService {
   @Transactional(readOnly = true)
   public DailyState dailyState(UUID userId) {
     LocalDate date = LocalDate.now(ZoneId.of("Asia/Seoul"));
-    var rows =
-        jdbc.query(
-            """
-            SELECT id,status FROM workout.workout_session
-            WHERE user_id=? AND (
-              (status='COMPLETED' AND (ended_at AT TIME ZONE 'Asia/Seoul')::date=?)
-              OR status IN ('ACTIVE','PAUSED'))
-            ORDER BY started_at DESC
-            """,
-            (rs, n) -> new Object[] {rs.getObject("id"), rs.getString("status")},
-            userId,
-            date);
-    boolean completed = rows.stream().anyMatch(row -> "COMPLETED".equals(row[1]));
-    UUID active =
-        rows.stream()
-            .filter(row -> !"COMPLETED".equals(row[1]))
-            .map(row -> (UUID) row[0])
-            .findFirst()
-            .orElse(null);
-    return new DailyState(date, completed, active);
+    Instant start = date.atStartOfDay(ZoneId.of("Asia/Seoul")).toInstant();
+    Instant end = date.plusDays(1).atStartOfDay(ZoneId.of("Asia/Seoul")).toInstant();
+    return jdbc.queryForObject(
+        """
+        SELECT EXISTS (
+          SELECT 1 FROM workout.workout_session
+          WHERE user_id=? AND status='COMPLETED' AND ended_at>=? AND ended_at<?
+        ) AS completed, (
+          SELECT id FROM workout.workout_session
+          WHERE user_id=? AND status IN ('ACTIVE','PAUSED')
+          ORDER BY started_at DESC LIMIT 1
+        ) AS active_session_id
+        """,
+        (rs, row) ->
+            new DailyState(
+                date, rs.getBoolean("completed"), (UUID) rs.getObject("active_session_id")),
+        userId,
+        timestamp(start),
+        timestamp(end),
+        userId);
   }
 
   private void enforceDailyPolicy(UUID userId, UUID sessionId, SyncRequest request) {
@@ -172,30 +243,30 @@ public class WorkoutSessionService {
         (request.status() == SessionStatus.COMPLETED ? request.endedAt() : request.startedAt())
             .atZone(ZoneId.of("Asia/Seoul"))
             .toLocalDate();
-    Integer completed =
+    Instant start = date.atStartOfDay(ZoneId.of("Asia/Seoul")).toInstant();
+    Instant end = date.plusDays(1).atStartOfDay(ZoneId.of("Asia/Seoul")).toInstant();
+    boolean[] conflicts =
         jdbc.queryForObject(
             """
-            SELECT count(*) FROM workout.workout_session
-            WHERE user_id=? AND id<>? AND status='COMPLETED'
-              AND (ended_at AT TIME ZONE 'Asia/Seoul')::date=?
+            SELECT EXISTS (
+              SELECT 1 FROM workout.workout_session
+              WHERE user_id=? AND id<>? AND status='COMPLETED' AND ended_at>=? AND ended_at<?
+            ) AS completed, EXISTS (
+              SELECT 1 FROM workout.workout_session
+              WHERE user_id=? AND id<>? AND status IN ('ACTIVE','PAUSED')
+            ) AS active
             """,
-            Integer.class,
+            (rs, row) -> new boolean[] {rs.getBoolean("completed"), rs.getBoolean("active")},
             userId,
             sessionId,
-            date);
-    if (completed != null && completed > 0)
-      throw new BusinessException(
-          WorkoutErrorCode.DAILY_WORKOUT_COMPLETED, "오늘의 루틴을 이미 완료했어요. 다음 운동은 내일 시작할 수 있어요.");
-    Integer active =
-        jdbc.queryForObject(
-            """
-            SELECT count(*) FROM workout.workout_session
-            WHERE user_id=? AND id<>? AND status IN ('ACTIVE','PAUSED')
-            """,
-            Integer.class,
+            timestamp(start),
+            timestamp(end),
             userId,
             sessionId);
-    if (active != null && active > 0)
+    if (conflicts[0])
+      throw new BusinessException(
+          WorkoutErrorCode.DAILY_WORKOUT_COMPLETED, "오늘의 루틴을 이미 완료했어요. 다음 운동은 내일 시작할 수 있어요.");
+    if (conflicts[1])
       throw new BusinessException(
           WorkoutErrorCode.WORKOUT_ALREADY_IN_PROGRESS, "진행 중인 운동을 먼저 종료한 뒤 다른 루틴을 시작해 주세요.");
   }
@@ -213,26 +284,77 @@ public class WorkoutSessionService {
   }
 
   private void replaceSets(UUID sessionId, List<SetResult> sets) {
-    jdbc.update("DELETE FROM workout.workout_set_result WHERE session_id=?", sessionId);
-    for (SetResult set : sets) {
-      jdbc.update(
-          """
-          INSERT INTO workout.workout_set_result(session_id,routine_set_id,actual_reps,actual_duration_seconds,
-              feedback_codes,error_counts,feedback_text,model_version,reference_model_id,tracking_available_pct,completed_at)
-          VALUES (?,?,?,?,?::jsonb,?::jsonb,?,?,?,?,?)
-          """,
-          sessionId,
-          set.routineSetId(),
-          set.actualReps(),
-          set.actualDurationSeconds(),
-          stringify(set.feedbackCodes()),
-          stringify(set.errorCounts()),
-          set.feedbackText(),
-          set.modelVersion(),
-          set.referenceModelId(),
-          set.trackingAvailablePct(),
-          timestamp(set.completedAt()));
+    if (sets.isEmpty()) {
+      jdbc.update("DELETE FROM workout.workout_set_result WHERE session_id=?", sessionId);
+      return;
     }
+    // Preserve snapshot-replacement semantics without rewriting every already-synced result.
+    var retained = new java.util.ArrayList<Object>();
+    retained.add(sessionId);
+    sets.forEach(set -> retained.add(set.routineSetId()));
+    jdbc.update(
+        "DELETE FROM workout.workout_set_result WHERE session_id=? AND routine_set_id NOT IN ("
+            + String.join(",", java.util.Collections.nCopies(sets.size(), "?"))
+            + ")",
+        retained.toArray());
+    List<Object[]> rows =
+        sets.stream()
+            .map(set ->
+                new Object[] {
+                  sessionId,
+                  set.routineSetId(),
+                  set.actualReps(),
+                  set.actualDurationSeconds(),
+                  stringify(set.feedbackCodes()),
+                  stringify(set.errorCounts()),
+                  set.feedbackText(),
+                  set.modelVersion(),
+                  set.referenceModelId(),
+                  set.trackingAvailablePct(),
+                  timestamp(set.completedAt())
+                })
+            .toList();
+    // One SQL statement for the bounded snapshot instead of one Execute per row.
+    // Values remain bound parameters; at most 100 sets / 1100 parameters are accepted.
+    String values =
+        String.join(
+            ",",
+            java.util.Collections.nCopies(rows.size(), "(?,?,?,?,?::jsonb,?::jsonb,?,?,?,?,?)"));
+    Object[] parameters = rows.stream().flatMap(java.util.Arrays::stream).toArray();
+    jdbc.update(
+        """
+        INSERT INTO workout.workout_set_result AS stored(session_id,routine_set_id,actual_reps,actual_duration_seconds,
+            feedback_codes,error_counts,feedback_text,model_version,reference_model_id,tracking_available_pct,completed_at)
+        VALUES
+        """
+            + values
+            + """
+            ON CONFLICT (session_id,routine_set_id) DO UPDATE SET
+              actual_reps=EXCLUDED.actual_reps,actual_duration_seconds=EXCLUDED.actual_duration_seconds,
+              feedback_codes=EXCLUDED.feedback_codes,error_counts=EXCLUDED.error_counts,
+              feedback_text=EXCLUDED.feedback_text,model_version=EXCLUDED.model_version,
+              reference_model_id=EXCLUDED.reference_model_id,tracking_available_pct=EXCLUDED.tracking_available_pct,
+              completed_at=EXCLUDED.completed_at
+            WHERE (stored.actual_reps,stored.actual_duration_seconds,stored.feedback_codes,stored.error_counts,
+              stored.feedback_text,stored.model_version,stored.reference_model_id,stored.tracking_available_pct,stored.completed_at)
+              IS DISTINCT FROM (EXCLUDED.actual_reps,EXCLUDED.actual_duration_seconds,EXCLUDED.feedback_codes,
+              EXCLUDED.error_counts,EXCLUDED.feedback_text,EXCLUDED.model_version,EXCLUDED.reference_model_id,
+              EXCLUDED.tracking_available_pct,EXCLUDED.completed_at)
+            """,
+        parameters);
+  }
+
+  public PlanContext planContext(UUID userId, UUID sessionId) {
+    // One atomic owner-filtered lookup. No multi-statement transaction or mutable set results.
+    List<String> snapshots =
+        jdbc.query(
+            "SELECT routine_snapshot FROM workout.workout_session WHERE id=? AND user_id=?",
+            (rs, row) -> rs.getString(1),
+            sessionId,
+            userId);
+    if (snapshots.isEmpty()) throw notFound();
+    // Parse only after JdbcTemplate has released its connection.
+    return new PlanContext(sessionId, parse(snapshots.getFirst()));
   }
 
   @Transactional(readOnly = true)
@@ -402,13 +524,13 @@ public class WorkoutSessionService {
           || set.feedbackCodes() == null
           || set.feedbackCodes().size() > 20
           || set.feedbackCodes().stream()
-              .anyMatch(code -> code == null || !code.matches("[A-Z_]{1,50}"))
+              .anyMatch(code -> code == null || !FEEDBACK_CODE.matcher(code).matches())
           || set.errorCounts() == null
           || set.errorCounts().size() > 20
           || set.errorCounts().entrySet().stream()
               .anyMatch(entry ->
                   entry.getKey() == null
-                      || !entry.getKey().matches("[A-Z_]{1,50}")
+                      || !FEEDBACK_CODE.matcher(entry.getKey()).matches()
                       || entry.getValue() == null
                       || entry.getValue() < 0)
           || (set.feedbackText() != null && set.feedbackText().length() > 1000)

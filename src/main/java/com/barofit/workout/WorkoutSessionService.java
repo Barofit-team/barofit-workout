@@ -31,6 +31,8 @@ public class WorkoutSessionService {
 
   private record PreparedSync(String snapshot, String hash) {}
 
+  private final KnownWorkoutSessions knownSessions = new KnownWorkoutSessions();
+
   @org.springframework.beans.factory.annotation.Autowired
   private WeeklyEngagementService engagement;
 
@@ -62,19 +64,25 @@ public class WorkoutSessionService {
         .isActualTransactionActive())
       return syncInTransaction(userId, sessionId, request, accessToken, null, prepared);
     boolean existing =
-        Boolean.TRUE.equals(
-            jdbc.queryForObject(
-                "SELECT EXISTS(SELECT 1 FROM workout.workout_session WHERE id=?)",
-                Boolean.class,
-                sessionId));
+        knownSessions.contains(userId, sessionId)
+            || Boolean.TRUE.equals(
+                jdbc.queryForObject(
+                    "SELECT EXISTS(SELECT 1 FROM workout.workout_session WHERE id=?)",
+                    Boolean.class,
+                    sessionId));
     // The remote lookup can take seconds. Do not occupy the small JDBC pool while waiting for it.
     JsonNode verifiedSource =
         existing
             ? null
             : routines.fetch(
                 request.routineId(), request.routineSnapshot().path("type").asText(), accessToken);
-    return transactions.execute(status ->
-        syncInTransaction(userId, sessionId, request, accessToken, verifiedSource, prepared));
+    SessionResponse response =
+        transactions.execute(status ->
+            syncInTransaction(userId, sessionId, request, accessToken, verifiedSource, prepared));
+    // TransactionTemplate returns only after commit. Caller-owned transactions never populate
+    // hints.
+    knownSessions.committed(userId, sessionId);
+    return response;
   }
 
   private SessionResponse syncInTransaction(
@@ -89,22 +97,7 @@ public class WorkoutSessionService {
         "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", Object.class, userId.toString());
     String snapshot = prepared.snapshot();
     String hash = prepared.hash();
-    List<Stored> rows =
-        jdbc.query(
-            """
-            SELECT user_id,routine_id,routine_snapshot,revision,payload_hash,status,started_at
-            FROM workout.workout_session WHERE id=? FOR UPDATE
-            """,
-            (rs, n) ->
-                new Stored(
-                    (UUID) rs.getObject("user_id"),
-                    (UUID) rs.getObject("routine_id"),
-                    parse(rs.getString("routine_snapshot")),
-                    rs.getLong("revision"),
-                    rs.getString("payload_hash"),
-                    SessionStatus.valueOf(rs.getString("status")),
-                    rs.getTimestamp("started_at").toInstant()),
-            sessionId);
+    List<Stored> rows = lockedSession(userId, sessionId, request);
     int inserted = 0;
     if (rows.isEmpty()) {
       inserted =
@@ -126,20 +119,8 @@ public class WorkoutSessionService {
               request.activeDurationSeconds(),
               request.restDurationSeconds());
 
-      // Re-read persisted values for timestamp precision and concurrent UUID collisions.
-      rows =
-          jdbc.query(
-              "SELECT user_id,routine_id,routine_snapshot,revision,payload_hash,status,started_at FROM workout.workout_session WHERE id=? FOR UPDATE",
-              (rs, n) ->
-                  new Stored(
-                      (UUID) rs.getObject("user_id"),
-                      (UUID) rs.getObject("routine_id"),
-                      parse(rs.getString("routine_snapshot")),
-                      rs.getLong("revision"),
-                      rs.getString("payload_hash"),
-                      SessionStatus.valueOf(rs.getString("status")),
-                      rs.getTimestamp("started_at").toInstant()),
-              sessionId);
+      // Re-read persisted values for precision and concurrent UUID collisions.
+      rows = lockedSession(userId, sessionId, request);
     }
     Stored stored = rows.getFirst();
     if (!stored.userId().equals(userId)) throw notFound();
@@ -149,7 +130,7 @@ public class WorkoutSessionService {
     if (!stored.snapshot().equals(request.routineSnapshot()))
       throw conflict("시작 시점의 루틴 스냅샷은 변경할 수 없습니다.");
     if (inserted == 1) {
-      enforceDailyPolicy(userId, sessionId, request);
+      enforceDailyPolicy(request, stored);
       JsonNode source =
           verifiedSource != null
               ? verifiedSource
@@ -172,7 +153,7 @@ public class WorkoutSessionService {
     if (stored.status() == SessionStatus.COMPLETED || stored.status() == SessionStatus.ABANDONED)
       throw conflict("종료된 세션은 수정할 수 없습니다.");
 
-    enforceDailyPolicy(userId, sessionId, request);
+    enforceDailyPolicy(request, stored);
     jdbc.update(
         """
         UPDATE workout.workout_session SET status=?,revision=?,payload_hash=?,
@@ -253,37 +234,51 @@ public class WorkoutSessionService {
         userId);
   }
 
-  private void enforceDailyPolicy(UUID userId, UUID sessionId, SyncRequest request) {
-    // Abandoning an old session must always remain possible to unblock switching.
-    if (request.status() == SessionStatus.ABANDONED) return;
+  private List<Stored> lockedSession(UUID userId, UUID sessionId, SyncRequest request) {
     LocalDate date =
         (request.status() == SessionStatus.COMPLETED ? request.endedAt() : request.startedAt())
             .atZone(ZoneId.of("Asia/Seoul"))
             .toLocalDate();
     Instant start = date.atStartOfDay(ZoneId.of("Asia/Seoul")).toInstant();
     Instant end = date.plusDays(1).atStartOfDay(ZoneId.of("Asia/Seoul")).toInstant();
-    boolean[] conflicts =
-        jdbc.queryForObject(
-            """
-            SELECT EXISTS (
-              SELECT 1 FROM workout.workout_session
-              WHERE user_id=? AND id<>? AND status='COMPLETED' AND ended_at>=? AND ended_at<?
-            ) AS completed, EXISTS (
-              SELECT 1 FROM workout.workout_session
-              WHERE user_id=? AND id<>? AND status IN ('ACTIVE','PAUSED')
-            ) AS active
-            """,
-            (rs, row) -> new boolean[] {rs.getBoolean("completed"), rs.getBoolean("active")},
-            userId,
-            sessionId,
-            timestamp(start),
-            timestamp(end),
-            userId,
-            sessionId);
-    if (conflicts[0])
+    // Fold the two indexed policy probes into the row-lock query. The per-user advisory lock
+    // is already held, so another session for this user cannot change between these checks.
+    return jdbc.query(
+        """
+        SELECT s.user_id,s.routine_id,s.routine_snapshot,s.revision,s.payload_hash,s.status,s.started_at,
+          EXISTS (SELECT 1 FROM workout.workout_session other
+            WHERE other.user_id=? AND other.id<>? AND other.status='COMPLETED'
+              AND other.ended_at>=? AND other.ended_at<?) AS completed_conflict,
+          EXISTS (SELECT 1 FROM workout.workout_session other
+            WHERE other.user_id=? AND other.id<>? AND other.status IN ('ACTIVE','PAUSED')) AS active_conflict
+        FROM workout.workout_session s WHERE s.id=? FOR UPDATE OF s
+        """,
+        (rs, n) ->
+            new Stored(
+                (UUID) rs.getObject("user_id"),
+                (UUID) rs.getObject("routine_id"),
+                parse(rs.getString("routine_snapshot")),
+                rs.getLong("revision"),
+                rs.getString("payload_hash"),
+                SessionStatus.valueOf(rs.getString("status")),
+                rs.getTimestamp("started_at").toInstant(),
+                rs.getBoolean("completed_conflict"),
+                rs.getBoolean("active_conflict")),
+        userId,
+        sessionId,
+        timestamp(start),
+        timestamp(end),
+        userId,
+        sessionId,
+        sessionId);
+  }
+
+  private void enforceDailyPolicy(SyncRequest request, Stored stored) {
+    if (request.status() == SessionStatus.ABANDONED) return;
+    if (stored.completedConflict())
       throw new BusinessException(
           WorkoutErrorCode.DAILY_WORKOUT_COMPLETED, "오늘의 루틴을 이미 완료했어요. 다음 운동은 내일 시작할 수 있어요.");
-    if (conflicts[1])
+    if (stored.activeConflict())
       throw new BusinessException(
           WorkoutErrorCode.WORKOUT_ALREADY_IN_PROGRESS, "진행 중인 운동을 먼저 종료한 뒤 다른 루틴을 시작해 주세요.");
   }
@@ -648,5 +643,7 @@ public class WorkoutSessionService {
       long revision,
       String hash,
       SessionStatus status,
-      Instant startedAt) {}
+      Instant startedAt,
+      boolean completedConflict,
+      boolean activeConflict) {}
 }

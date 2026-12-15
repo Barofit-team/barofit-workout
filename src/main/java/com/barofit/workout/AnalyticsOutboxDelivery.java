@@ -14,6 +14,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
@@ -43,23 +44,32 @@ public class AnalyticsOutboxDelivery {
     return !internalToken.isBlank();
   }
 
-  @Transactional
+  @Transactional(propagation = Propagation.NOT_SUPPORTED)
   public void deliver(UUID sessionId) {
     List<Completion> rows =
         jdbc.query(
             """
-            SELECT o.session_id,o.attempts,s.user_id,s.routine_id,s.ended_at,s.active_duration_seconds,
+            WITH candidate AS (
+              SELECT session_id FROM workout.analytics_completion_outbox
+              WHERE session_id=? AND delivered_at IS NULL AND next_attempt_at<=clock_timestamp()
+              FOR UPDATE SKIP LOCKED
+            ), claimed AS (
+              UPDATE workout.analytics_completion_outbox o
+              SET next_attempt_at=clock_timestamp()+interval '30 seconds'
+              FROM candidate c WHERE o.session_id=c.session_id
+              RETURNING o.session_id,o.attempts,o.next_attempt_at
+            )
+            SELECT o.session_id,o.attempts,o.next_attempt_at,s.user_id,s.routine_id,s.ended_at,
+                   s.active_duration_seconds,
                    (SELECT COALESCE(SUM(r.actual_reps),0)
                     FROM workout.workout_set_result r WHERE r.session_id=s.id) AS total_reps
-            FROM workout.analytics_completion_outbox o
-            JOIN workout.workout_session s ON s.id=o.session_id
-            WHERE o.session_id=? AND o.delivered_at IS NULL AND o.next_attempt_at<=now()
-            FOR UPDATE OF o SKIP LOCKED
+            FROM claimed o JOIN workout.workout_session s ON s.id=o.session_id
             """,
             (rs, row) ->
                 new Completion(
                     (UUID) rs.getObject("session_id"),
                     rs.getInt("attempts"),
+                    rs.getTimestamp("next_attempt_at"),
                     (UUID) rs.getObject("user_id"),
                     (UUID) rs.getObject("routine_id"),
                     rs.getTimestamp("ended_at"),
@@ -68,6 +78,9 @@ public class AnalyticsOutboxDelivery {
             sessionId);
     if (rows.isEmpty()) return;
     Completion completion = rows.getFirst();
+    // The atomic SQL above claims a 30s lease and releases its connection before HTTP.
+    // The 4s HTTP budget is shorter than the lease. Crash recovery uses next_attempt_at;
+    // a late response must match its lease before acknowledging or rescheduling a row.
     try {
       int totalReps = Math.toIntExact(completion.totalReps());
       String body =
@@ -89,8 +102,9 @@ public class AnalyticsOutboxDelivery {
       int status = http.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
       if (status >= 200 && status < 300) {
         jdbc.update(
-            "UPDATE workout.analytics_completion_outbox SET delivered_at=now() WHERE session_id=?",
-            sessionId);
+            "UPDATE workout.analytics_completion_outbox SET delivered_at=now() WHERE session_id=? AND delivered_at IS NULL AND next_attempt_at=?",
+            sessionId,
+            completion.leaseUntil());
         return;
       }
       log.warn("Analytics completion delivery failed: sessionId={}, status={}", sessionId, status);
@@ -108,15 +122,17 @@ public class AnalyticsOutboxDelivery {
         """
         UPDATE workout.analytics_completion_outbox
         SET attempts=attempts+1,next_attempt_at=now()+(? * interval '1 second')
-        WHERE session_id=?
+        WHERE session_id=? AND delivered_at IS NULL AND next_attempt_at=?
         """,
         delaySeconds,
-        sessionId);
+        sessionId,
+        completion.leaseUntil());
   }
 
   private record Completion(
       UUID sessionId,
       int attempts,
+      Timestamp leaseUntil,
       UUID userId,
       UUID routineId,
       Timestamp endedAt,
